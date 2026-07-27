@@ -1,6 +1,7 @@
 import math
 import random
 import traceback
+import time
 from datetime import datetime
 
 STAR_DATA = {
@@ -149,6 +150,16 @@ class StarChart(QWidget):
         self._zoom_label_timer.timeout.connect(lambda: setattr(self, '_show_zoom_label', False) or self.update())
         self._show_zoom_label = False
 
+        # 悬停重绘合并：~20ms 定时器，把每次鼠标移动的全量重绘降为最多 ~50fps
+        self._hover_timer = QTimer(self)
+        self._hover_timer.setSingleShot(True)
+        self._hover_timer.setInterval(20)
+        self._hover_timer.timeout.connect(self.update)
+
+        # JD 缓存：paint 内按秒缓存，避免每帧重复计算儒略日
+        self._jd_cache = 0.0
+        self._jd_cache_t = 0.0
+
         self._info_panel_rect = QRectF()
         self._drag_threshold = 5
         self._press_pos = None
@@ -214,32 +225,33 @@ class StarChart(QWidget):
         run_in_background(_compute, on_finished=_on_done)
 
     def _refresh_network(self):
-        """Refresh satellite + aircraft data in background threads."""
+        """Refresh satellite + aircraft data in background threads.
+
+        取数 + 计算整体移入后台线程，主线程只负责接收结果并刷新，
+        避免 GUI 线程被阻塞的网络 / TLE 重计算冻结（可达 10s）。
+        """
         if not config.is_pro:
             return
         from app.core.background_worker import run_in_background
         dt = datetime.now()
 
-        # ── Satellite positions (heavy TLE computation) ──
-        bg_data = sky.get_satellite_positions_bg(dt)
-        run_in_background(
-            target=compute_satellites_bg,
-            args=(bg_data,),
-            on_finished=lambda res: self._on_satellites_done(res) if res else None,
-        )
+        def _fetch_and_compute():
+            bg_data = sky.get_satellite_positions_bg(dt)
+            sats = compute_satellites_bg(bg_data)
+            # 保留「显示航空器」开关（show_iss_track）的用户设置
+            acs = self._fetch_aircraft_bg(dt) if config.pro_settings.get("show_iss_track", True) else []
+            return sats, acs
 
-        # ── Aircraft data (network I/O) ──
-        self._aircraft = []
-        self._aircraft_warnings = []
-        if config.pro_settings.get("show_iss_track", True):
-            run_in_background(
-                target=self._fetch_aircraft_bg,
-                args=(dt,),
-                on_finished=lambda res: self._on_aircraft_done(res) if res else None,
-            )
+        run_in_background(_fetch_and_compute, on_finished=lambda r: self._on_network_done(r))
 
-    def _on_satellites_done(self, results):
-        self._satellites = results
+    def _on_network_done(self, result):
+        try:
+            sats, acs = result
+        except Exception:
+            sats, acs = [], []
+        self._satellites = sats or []
+        self._aircraft = acs or []
+        self._compute_aircraft_warnings()
         self.update()
 
     def _fetch_aircraft_bg(self, dt):
@@ -253,11 +265,15 @@ class StarChart(QWidget):
         except Exception:
             return None
 
-    def _on_aircraft_done(self, results):
-        if results is not None:
-            self._aircraft = results
+    def _compute_aircraft_warnings(self):
+        """邻近告警计算（仅在数据刷新 / 选中变化时调用一次，结果缓存复用）。"""
+        if not config.is_pro or not self._selected_obj or not self._aircraft:
             self._aircraft_warnings = []
-            self.update()
+            return
+        from app.api.adsb_api import check_aircraft_proximity
+        target_alt = self._selected_obj.get("altitude", 0)
+        target_az = self._selected_obj.get("azimuth", 0)
+        self._aircraft_warnings = check_aircraft_proximity(self._aircraft, target_alt, target_az)
 
     def _tick(self):
         self._time_offset += 0.25
@@ -367,7 +383,7 @@ class StarChart(QWidget):
             hit = self._hit_test(pos)
             if hit != self._hovered_obj:
                 self._hovered_obj = hit
-                self.update()
+                self._hover_timer.start()   # 合并多次移动，最多 ~50fps 重绘
 
     def mouseReleaseEvent(self, event: QMouseEvent):
         if self._fov_dragging:
@@ -382,6 +398,7 @@ class StarChart(QWidget):
                     self._selected_obj = hit if hit != self._selected_obj else None
                 else:
                     self._selected_obj = None
+                self._compute_aircraft_warnings()
                 self.update()
             self._is_panning = False
             self._press_pos = None
@@ -486,6 +503,12 @@ class StarChart(QWidget):
     def paintEvent(self, event):
         self._elapsed.start()
 
+        # JD 按秒缓存，避免每帧重复计算儒略日
+        _now = time.time()
+        if _now - self._jd_cache_t > 1:
+            self._jd_cache = sky.get_jd()
+            self._jd_cache_t = _now
+
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
@@ -535,8 +558,8 @@ class StarChart(QWidget):
 
         dc = self._device_config
         stars_info = f"{len(self._stars)} 颗恒星 (星等 ≤ {dc['mag_limit']})" if dc["mag_limit"] < 99 else "全部恒星"
-        jd = sky.get_jd()
-        mjd = sky.get_mjd()
+        jd = self._jd_cache
+        mjd = self._jd_cache - 2400000.5
         now = datetime.now()
         txt = (
             f"{dc['icon']} {dc['name']}  |  {stars_info}  |  "
@@ -671,6 +694,12 @@ class StarChart(QWidget):
         painter.setPen(pen)
         painter.setBrush(Qt.BrushStyle.NoBrush)
 
+        # 预构建 (ra,dec) → 星名 查找表，避免每条连线都遍历全部恒星造成 O(N×M) 匹配
+        ra_dec_to_name = {}
+        for s in self._stars:
+            key = (round(s.get("ra", 0) / 2) * 2, round(s.get("dec", 0) / 5) * 5)
+            ra_dec_to_name[key] = s.get("name")
+
         star_pos = {}
         for s in self._stars:
             p = self._sky_to_screen(s["altitude"], s["azimuth"], ecx, ecy, erad)
@@ -678,12 +707,8 @@ class StarChart(QWidget):
 
         for const_name, lines in self._const_lines.items():
             for ra1, dec1, ra2, dec2 in lines:
-                s1 = s2 = None
-                for s in self._stars:
-                    if abs(s.get("ra", 0) - ra1) < 2 and abs(s.get("dec", 0) - dec1) < 5:
-                        s1 = s["name"]
-                    if abs(s.get("ra", 0) - ra2) < 2 and abs(s.get("dec", 0) - dec2) < 5:
-                        s2 = s["name"]
+                s1 = ra_dec_to_name.get((round(ra1 / 2) * 2, round(dec1 / 5) * 5))
+                s2 = ra_dec_to_name.get((round(ra2 / 2) * 2, round(dec2 / 5) * 5))
                 if s1 and s2 and s1 in star_pos and s2 in star_pos:
                     painter.drawLine(star_pos[s1], star_pos[s2])
 
@@ -1107,18 +1132,11 @@ class StarChart(QWidget):
                              f"{ac['altitude_ft']:.0f}ft  {ac['velocity_kmh']:.0f}km/h")
 
     def _draw_aircraft_warnings(self, painter):
-        if not config.is_pro or not self._selected_obj or not self._aircraft:
-            return
-        target_alt = self._selected_obj.get("altitude", 0)
-        target_az = self._selected_obj.get("azimuth", 0)
-        from app.api.adsb_api import check_aircraft_proximity
-        warnings = check_aircraft_proximity(self._aircraft, target_alt, target_az)
-        self._aircraft_warnings = warnings
-        if not warnings:
+        if not config.is_pro or not self._aircraft_warnings:
             return
         y = 20
         painter.setFont(Theme.font(11, bold=True))
-        for w in warnings[:3]:
+        for w in self._aircraft_warnings[:3]:
             fm = QFontMetrics(painter.font())
             text = f"⚠️ {w['callsign']} 距目标 {w['separation']:.0f}°"
             tw = fm.horizontalAdvance(text) + 20
@@ -1229,7 +1247,7 @@ class StarChart(QWidget):
                 continue
 
             if vis and "transit_hour" in vis:
-                lst = sky.get_jd() % 1 * 24
+                lst = self._jd_cache % 1 * 24
                 az_sim = (lst - obj.get("ra", 0) / 15) * 15 % 360
             else:
                 az_sim = hash(obj_id) % 360
@@ -1535,7 +1553,7 @@ class StarChart(QWidget):
         if dist <= erad:
             alt_deg = 90.0 * (dist / erad) ** 2
             az_deg = math.degrees(math.atan2(dx, -dy)) % 360
-            lst = sky.get_jd() % 1 * 24
+            lst = self._jd_cache % 1 * 24
             ra = lst - az_deg / 15
             if ra < 0: ra += 24
             dec = 90 - alt_deg

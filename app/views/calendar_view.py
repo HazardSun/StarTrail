@@ -194,7 +194,7 @@ class CalendarView(QWidget):
         self._display_month = self._current_date.month
         self._selected_day = date.today().day
         self._all_events = sky.get_all_events()
-        self._moon = sky.get_moon_phase()
+        self._moon = {}
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -500,45 +500,27 @@ class CalendarView(QWidget):
         title.setStyleSheet(f"color: {Theme.ACCENT};")
         layout.addWidget(title)
 
-        lines = []
-
-        # ── 可见行星（望远镜推荐） ──
-        try:
-            planets = sky.get_planet_positions()
-            visible = [p for p in planets if p.get("altitude", 0) > 15]
-            if visible:
-                names = "、".join(p["name"] for p in visible[:3])
-                lines.append(f"🔭 望远镜目标: {names}")
-        except Exception:
-            pass
-
-        # ── 今日天象 ──
+        # ── 今日天象（便宜，主线程直接计算） ──
         try:
             today_events = [e for e in self._all_events if e["date"] == today.strftime("%Y-%m-%d")]
             for e in today_events:
-                lines.append(f"🌠 {e['title']} ({e['type']})")
+                lbl = QLabel(f"🌠 {e['title']} ({e['type']})")
+                lbl.setFont(Theme.font(11))
+                lbl.setStyleSheet(f"color: {Theme.TEXT_SECONDARY};")
+                lbl.setWordWrap(True)
+                layout.addWidget(lbl)
         except Exception:
             pass
 
-        # ── 月相提示 ──
-        try:
-            moon = getattr(self, '_moon', {}) or sky.get_moon_phase()
-            mp = moon.get("phase", 0)
-            icon = moon.get("icon", "🌙")
-            name = moon.get("name", "")
-            if abs(mp - 0.5) > 0.3:
-                lines.append(f"{icon} {name} · 月光偏亮，不适合深空观测")
-            else:
-                lines.append(f"{icon} {name} · 月光干扰小，适合深空观测")
-        except Exception:
-            pass
+        # ── 行星 / 月相（重计算，后台加载，保持 loading 占位） ──
+        self._today_astro_lbl = QLabel("🔭 正在计算行星与月相...")
+        self._today_astro_lbl.setFont(Theme.font(11))
+        self._today_astro_lbl.setStyleSheet(f"color: {Theme.TEXT_MUTED};")
+        self._today_astro_lbl.setWordWrap(True)
+        layout.addWidget(self._today_astro_lbl)
 
-        for line in lines:
-            lbl = QLabel(line)
-            lbl.setFont(Theme.font(11))
-            lbl.setStyleSheet(f"color: {Theme.TEXT_SECONDARY};")
-            lbl.setWordWrap(True)
-            layout.addWidget(lbl)
+        # 后台拉取行星与月相，完成后回填标签
+        self._refresh_astro_async()
 
         # ── 卫星当前位置 / 推荐观星地（联网 + 重计算，后台加载） ──
         sat_lbl = QLabel("🛸 正在获取卫星与观星地信息...")
@@ -593,6 +575,38 @@ class CalendarView(QWidget):
         run_in_background(_fetch, on_finished=_on_done, on_error=lambda e: None)
 
         return section
+
+    def _refresh_astro_async(self):
+        """行星位置 / 月相计算较重（含 Skyfield），统一在后台执行。"""
+        from app.core.background_worker import run_in_background
+
+        def _fetch():
+            return sky.get_planet_positions(), getattr(self, '_moon', {}) or sky.get_moon_phase()
+
+        def _on_done(res):
+            try:
+                planets, moon = res
+                self._moon = moon or {}
+                lines = []
+                visible = [p for p in (planets or []) if p.get("altitude", 0) > 15]
+                if visible:
+                    names = "、".join(p["name"] for p in visible[:3])
+                    lines.append(f"🔭 望远镜目标: {names}")
+                mp = self._moon.get("phase", 0)
+                icon = self._moon.get("icon", "🌙")
+                name = self._moon.get("name", "")
+                if abs(mp - 0.5) > 0.3:
+                    lines.append(f"{icon} {name} · 月光偏亮，不适合深空观测")
+                else:
+                    lines.append(f"{icon} {name} · 月光干扰小，适合深空观测")
+                if lines:
+                    self._today_astro_lbl.setText("\n".join(lines))
+                    self._today_astro_lbl.setStyleSheet(f"color: {Theme.TEXT_SECONDARY};")
+                self._update_header()
+            except Exception:
+                pass
+
+        run_in_background(_fetch, on_finished=_on_done, on_error=lambda e: None)
 
     # ── 专业模式 ──
     def _build_pro_section(self, parent):
@@ -656,15 +670,16 @@ class CalendarView(QWidget):
         self.month_label.setText(
             f"{self._current_date.year}年 {self._current_date.month}月"
         )
-        self.moon_indicator.setText(
-            f"{self._moon['icon']} {self._moon['name']}  "
-            f"照明 {self._moon['illumination']}"
-        )
+        moon = getattr(self, '_moon', {})
+        if moon:
+            self.moon_indicator.setText(
+                f"{moon.get('icon', '')} {moon.get('name', '')}  "
+                f"照明 {moon.get('illumination', 0)}"
+            )
 
     # ── 生命周期 ──
     def on_show(self):
-        self._moon = sky.get_moon_phase()
-        self._update_header()
+        self._refresh_astro_async()
         self._update_event_list()
 
     def on_mode_changed(self, mode):

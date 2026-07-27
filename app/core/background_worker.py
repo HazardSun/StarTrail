@@ -1,12 +1,44 @@
-from PySide6.QtCore import QObject, Signal, QRunnable, QThreadPool, QTimer
+from PySide6.QtCore import QObject, Signal, Slot, QRunnable, QThreadPool, QTimer, Qt
+from PySide6.QtWidgets import QApplication
 
 # Use at most 2 background threads to avoid oversubscribing the NPU/GPU
 QThreadPool.globalInstance().setMaxThreadCount(2)
 
 
+class _Relay(QObject):
+    """主线程桥接对象。
+
+    后台 worker 在子线程 emit ``finished`` 信号（payload 为 ``(ok, data)``），
+    本对象通过 QueuedConnection 在主线程执行 ``_dispatch`` 槽，再调用用户传入的
+    ``on_finished`` / ``on_error`` 回调，从而保证 GUI 操作一定发生在主线程，
+    避免在工作线程里直接操作控件导致的偶发崩溃 / 画面撕裂。
+    """
+
+    def __init__(self, on_finished, on_error):
+        app = QApplication.instance()
+        super().__init__(app if app else None)
+        self._on_finished = on_finished
+        self._on_error = on_error
+
+    @Slot(object)
+    def _dispatch(self, payload):
+        ok, data = payload
+        try:
+            if ok:
+                if self._on_finished:
+                    self._on_finished(data)
+            else:
+                if self._on_error:
+                    self._on_error(data)
+        except Exception:
+            pass
+        finally:
+            # 回调执行完毕后再销毁自身（及其子对象 _TaskSignals），避免重复回收
+            self.deleteLater()
+
+
 class _TaskSignals(QObject):
     finished = Signal(object)
-    error = Signal(str)
 
 
 class _Task(QRunnable):
@@ -20,48 +52,24 @@ class _Task(QRunnable):
     def run(self):
         try:
             result = self._target(*self._args, **self._kwargs)
-            try:
-                self._signals.finished.emit(result)
-            except RuntimeError:
-                pass  # app shutting down
+            self._signals.finished.emit((True, result))
         except Exception as e:
-            try:
-                self._signals.error.emit(str(e))
-            except RuntimeError:
-                pass  # app shutting down
-
-
-_SIGNAL_REFS = []
+            self._signals.finished.emit((False, e))
 
 
 def run_in_background(target, on_finished=None, on_error=None, args=None, kwargs=None):
-    """Run `target(*args, **kwargs)` in a background thread via QThreadPool."""
+    """Run `target(*args, **kwargs)` in a background thread via QThreadPool.
+
+    用户回调 ``on_finished`` / ``on_error`` 会通过常驻主线程的 ``_Relay`` 在主线程执行，
+    避免在子线程中直接操作 GUI 控件。调用方写法保持不变。
+    """
     signals = _TaskSignals()
-    _SIGNAL_REFS.append(signals)  # prevent GC of the C++ QObject
+    relay = _Relay(on_finished, on_error)
+    # 生命周期与 relay 绑定：relay 销毁时自动清理 signals
+    signals.setParent(relay)
 
     task = _Task(target, args or (), kwargs or {}, signals)
-
-    def release():
-        if signals in _SIGNAL_REFS:
-            _SIGNAL_REFS.remove(signals)
-
-    if on_finished:
-        def _safe_finished(res):
-            try:
-                on_finished(res)
-            except Exception:
-                pass  # widget likely destroyed
-        signals.finished.connect(_safe_finished)
-    if on_error:
-        def _safe_error(err):
-            try:
-                on_error(err)
-            except Exception:
-                pass  # widget likely destroyed
-        signals.error.connect(_safe_error)
-    signals.finished.connect(release)
-    signals.error.connect(release)
-
+    signals.finished.connect(relay._dispatch, Qt.ConnectionType.QueuedConnection)
     QThreadPool.globalInstance().start(task)
 
 

@@ -33,7 +33,7 @@ class LoadingOverlay(QWidget):
             self.setGeometry(self.parent().rect())
         super().show()
         self.raise_()
-        self._timer.start()
+        self._timer.start(40)
         self.update()
 
     def paintEvent(self, event):

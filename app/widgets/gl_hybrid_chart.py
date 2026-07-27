@@ -10,10 +10,11 @@ import numpy as np
 
 from PySide6.QtWidgets import QSizePolicy
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
-from PySide6.QtCore import Qt, QTimer, QPointF, QRectF
+from PySide6.QtCore import Qt, QTimer, QPointF, QRectF, Signal
 from PySide6.QtGui import (QMatrix4x4, QVector3D, QColor, QPainter,
                            QPen, QBrush, QFontMetrics, QSurfaceFormat)
-from PySide6.QtOpenGL import QOpenGLShaderProgram, QOpenGLBuffer, QOpenGLVertexArrayObject
+from PySide6.QtOpenGL import (QOpenGLShader, QOpenGLShaderProgram,
+                              QOpenGLBuffer, QOpenGLVertexArrayObject)
 from OpenGL import GL
 
 from app.theme import Theme
@@ -39,7 +40,28 @@ def _altaz_to_xyz(alt, az):
     r = math.cos(ar)
     return (r*math.sin(azr), math.sin(ar), r*math.cos(azr))
 
+# float32 可表示的安全上限，用于把所有写入 GL 缓冲的数值裁剪到有限范围，
+# 从根本上杜绝 numpy / GL 调用中因 int/float 超出表示范围而抛出的 OverflowError。
+_F32_MAX = float(np.finfo(np.float32).max)
+
+def _to_f32(value):
+    """把任意数值安全地转换为 float32 可表示的有限值（非有限值归零）。"""
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(v):
+        return 0.0
+    if v > _F32_MAX:
+        return _F32_MAX
+    if v < -_F32_MAX:
+        return -_F32_MAX
+    return v
+
 class GLHybridChart(QOpenGLWidget):
+    # GL 初始化失败时发出的信号，供 sky_view 在运行时无缝回退到 2D 渲染器 StarChart
+    gl_init_failed = Signal()
+
     def __init__(self, parent=None):
         fmt = QSurfaceFormat(); fmt.setSamples(4); fmt.setSwapInterval(1)
         QSurfaceFormat.setDefaultFormat(fmt)
@@ -72,6 +94,9 @@ class GLHybridChart(QOpenGLWidget):
         self._net_timer = QTimer(self); self._net_timer.timeout.connect(self._refresh_net); self._net_timer.start(600000)
         QTimer.singleShot(3000, self._refresh_net)
         self._gl_ok = False
+        self._fallback_emitted = False  # 保证 gl_init_failed 信号仅发射一次
+        self._st_upload_ok = True       # 星星上传是否成功（失败仅跳过 GL 星星绘制）
+        self._overlay_failed = False    # 叠加层是否曾失败（避免反复尝试）
         self._last_paint_ms = 0
 
     def set_show(self, k, v): setattr(self, f"_show_{k}", v); self.update()
@@ -81,6 +106,18 @@ class GLHybridChart(QOpenGLWidget):
     def set_camera_fov(self, params):
         self._camera_fov = params
         self.update()
+
+    def _emit_fallback(self):
+        """线程 / GL 上下文安全地、且仅一次地通知上层回退到 2D 渲染器。
+
+        在 GL 调用栈内直接 emit 信号在某些驱动/平台上可能引发二次异常，
+        因此用 QTimer.singleShot(0, ...) 把 emit 延迟到 GL 上下文之外执行。
+        """
+        if self._fallback_emitted:
+            return
+        self._fallback_emitted = True
+        self._gl_ok = False
+        QTimer.singleShot(0, lambda: self.gl_init_failed.emit())
 
     def refresh(self):
         dt = datetime.now()
@@ -152,77 +189,141 @@ class GLHybridChart(QOpenGLWidget):
 
     # ═══ OpenGL ═══
     def initializeGL(self):
-        GL.glClearColor(0,0,0.02,1); GL.glEnable(GL.GL_DEPTH_TEST)
-        GL.glEnable(GL.GL_PROGRAM_POINT_SIZE); GL.glEnable(GL.GL_BLEND)
-        GL.glBlendFunc(GL.GL_SRC_ALPHA, GL.GL_ONE_MINUS_SRC_ALPHA)
-        for name, src in [('star', STAR_VERTEX_SHADER), ('sky', SKYBOX_VERTEX_SHADER)]:
-            pass
-        self._sp = QOpenGLShaderProgram()
-        self._sp.addShaderFromSourceCode(QOpenGLShader.Vertex, STAR_VERTEX_SHADER)
-        self._sp.addShaderFromSourceCode(QOpenGLShader.Fragment, STAR_FRAGMENT_SHADER); self._sp.link()
-        self._skp = QOpenGLShaderProgram()
-        self._skp.addShaderFromSourceCode(QOpenGLShader.Vertex, SKYBOX_VERTEX_SHADER)
-        self._skp.addShaderFromSourceCode(QOpenGLShader.Fragment, SKYBOX_FRAGMENT_SHADER); self._skp.link()
-        sb = np.array([-1,-1,-1,1,-1,-1,1,1,-1,-1,-1,-1,1,1,-1,-1,1,-1,
-            -1,-1,1,1,-1,1,1,1,1,-1,-1,1,1,1,1,-1,1,1,
-            -1,1,-1,1,1,-1,1,1,1,-1,1,-1,1,1,1,-1,1,1,
-            -1,-1,-1,-1,1,-1,-1,1,1,-1,-1,-1,-1,1,1,-1,-1,1,
-            1,-1,-1,1,1,-1,1,1,1,1,-1,-1,1,1,1,1,-1,1,
-            -1,-1,-1,-1,-1,1,1,-1,1,-1,-1,-1,1,-1,1,1,-1,-1], dtype=np.float32)
-        self._skvao = QOpenGLVertexArrayObject(); self._skvao.create(); self._skvao.bind()
-        self._skvbo = QOpenGLBuffer(); self._skvbo.create(); self._skvbo.bind()
-        self._skvbo.allocate(sb.tobytes(), sb.nbytes)
-        GL.glVertexAttribPointer(0,3,GL.GL_FLOAT,GL.GL_FALSE,0,None); GL.glEnableVertexAttribArray(0)
-        self._skvao.release()
-        self._stvao = QOpenGLVertexArrayObject(); self._stvao.create()
-        self._stvbo = QOpenGLBuffer(); self._stvbo.create()
-        self._gl_ok = True
+        # 整体包 try/except：任何 GL 上下文/着色器异常都不让其冒泡，
+        # 而是置 _gl_ok=False、打印诊断并通知上层回退到 2D 渲染器。
+        try:
+            GL.glClearColor(0,0,0.02,1); GL.glEnable(GL.GL_DEPTH_TEST)
+            GL.glEnable(GL.GL_PROGRAM_POINT_SIZE); GL.glEnable(GL.GL_BLEND)
+            GL.glBlendFunc(GL.GL_SRC_ALPHA, GL.GL_ONE_MINUS_SRC_ALPHA)
+            self._sp = QOpenGLShaderProgram()
+            self._sp.addShaderFromSourceCode(QOpenGLShader.Vertex, STAR_VERTEX_SHADER)
+            self._sp.addShaderFromSourceCode(QOpenGLShader.Fragment, STAR_FRAGMENT_SHADER); self._sp.link()
+            self._skp = QOpenGLShaderProgram()
+            self._skp.addShaderFromSourceCode(QOpenGLShader.Vertex, SKYBOX_VERTEX_SHADER)
+            self._skp.addShaderFromSourceCode(QOpenGLShader.Fragment, SKYBOX_FRAGMENT_SHADER); self._skp.link()
+            sb = np.array([-1,-1,-1,1,-1,-1,1,1,-1,-1,-1,-1,1,1,-1,-1,1,-1,
+                -1,-1,1,1,-1,1,1,1,1,-1,-1,1,1,1,1,-1,1,1,
+                -1,1,-1,1,1,-1,1,1,1,-1,1,-1,1,1,1,-1,1,1,
+                -1,-1,-1,-1,1,-1,-1,1,1,-1,-1,-1,-1,1,1,-1,-1,1,
+                1,-1,-1,1,1,-1,1,1,1,1,-1,-1,1,1,1,1,-1,1,
+                -1,-1,-1,-1,-1,1,1,-1,1,-1,-1,-1,1,-1,1,1,-1,-1], dtype=np.float32)
+            self._skvao = QOpenGLVertexArrayObject(); self._skvao.create(); self._skvao.bind()
+            self._skvbo = QOpenGLBuffer(); self._skvbo.create(); self._skvbo.bind()
+            self._skvbo.allocate(sb.tobytes(), sb.nbytes)
+            GL.glVertexAttribPointer(0,3,GL.GL_FLOAT,GL.GL_FALSE,0,None); GL.glEnableVertexAttribArray(0)
+            self._skvao.release()
+            self._stvao = QOpenGLVertexArrayObject(); self._stvao.create()
+            self._stvbo = QOpenGLBuffer(); self._stvbo.create()
+            self._gl_ok = True
+        except (Exception, OverflowError) as _err:
+            self._gl_ok = False
+            traceback.print_exc()
+            # 延迟、且仅一次地通知上层回退（避免 GL 上下文内直接 emit 引发的二次异常）
+            self._emit_fallback()
 
     def resizeGL(self,w,h): GL.glViewport(0,0,w,h)
 
     def _upload_stars(self):
         if not self._gl_ok: return
-        vis = [s for s in self._stars if s.get("altitude",-90) > -5]
-        n = len(vis)
-        if n == 0: self._st_cnt = 0; return
-        d = np.zeros(n*8, np.float32)
-        for i,s in enumerate(vis):
-            x,y,z = _altaz_to_xyz(s["altitude"],s["azimuth"])
-            d[i*8]=x*5; d[i*8+1]=y*5; d[i*8+2]=z*5; d[i*8+3]=s.get("mag",5)
-            r,g,b = _srgb(s.get("color","#FFFFFF"))
-            d[i*8+4]=r; d[i*8+5]=g; d[i*8+6]=b; d[i*8+7]=hash(s.get("name",""))%1000*0.00628
-        self._st_cnt = n
-        self._stvao.bind(); self._stvbo.bind()
-        self._stvbo.allocate(d.tobytes(), d.nbytes)
-        stride=32
-        GL.glVertexAttribPointer(0,3,GL.GL_FLOAT,GL.GL_FALSE,stride,None); GL.glEnableVertexAttribArray(0)
-        GL.glVertexAttribPointer(1,1,GL.GL_FLOAT,GL.GL_FALSE,stride,ctypes.c_void_p(12)); GL.glEnableVertexAttribArray(1)
-        GL.glVertexAttribPointer(2,3,GL.GL_FLOAT,GL.GL_FALSE,stride,ctypes.c_void_p(16)); GL.glEnableVertexAttribArray(2)
-        GL.glVertexAttribPointer(3,1,GL.GL_FLOAT,GL.GL_FALSE,stride,ctypes.c_void_p(28)); GL.glEnableVertexAttribArray(3)
-        self._stvao.release()
+        try:
+            vis = [s for s in self._stars if s.get("altitude", -90) > -5]
+            # 防御：限制上传星星数量，避免 buffer allocate 的 count 超过 C int 上限
+            MAX_STARS = 50000
+            if len(vis) > MAX_STARS:
+                vis = vis[:MAX_STARS]
+            n = len(vis)
+            if n == 0:
+                self._st_cnt = 0
+                return
+            d = np.zeros(n * 8, np.float32)
+            for i, s in enumerate(vis):
+                # 数值裁剪：把 alt/az 限制到有效区间，再写入 float32 安全范围，
+                # 防止 cos/sin 输入异常或 hash 结果过大导致溢出。
+                alt = float(min(90.0, max(-90.0, s.get("altitude", 0.0) or 0.0)))
+                az = float(s.get("azimuth", 0.0) or 0.0) % 360.0
+                x, y, z = _altaz_to_xyz(alt, az)
+                d[i*8]   = _to_f32(x * 5.0)
+                d[i*8+1] = _to_f32(y * 5.0)
+                d[i*8+2] = _to_f32(z * 5.0)
+                d[i*8+3] = _to_f32(s.get("mag", 5.0))
+                r, g, b = _srgb(s.get("color", "#FFFFFF"))
+                d[i*8+4] = _to_f32(r)
+                d[i*8+5] = _to_f32(g)
+                d[i*8+6] = _to_f32(b)
+                # hash() 可能返回很大的整数，先取模再乘，确保落入 float32 安全区间
+                phase = (hash(s.get("name", "")) % 1000) * 0.00628
+                d[i*8+7] = _to_f32(phase)
+            self._st_cnt = n
+            self._stvao.bind(); self._stvbo.bind()
+            # 防御：clamp count 到 int 安全范围，杜绝 allocate(int) 的 OverflowError
+            count = int(min(int(d.nbytes), 0x7FFFFFFF))
+            self._stvbo.allocate(d.tobytes(), count)
+            stride = 32
+            GL.glVertexAttribPointer(0,3,GL.GL_FLOAT,GL.GL_FALSE,stride,None); GL.glEnableVertexAttribArray(0)
+            GL.glVertexAttribPointer(1,1,GL.GL_FLOAT,GL.GL_FALSE,stride,ctypes.c_void_p(12)); GL.glEnableVertexAttribArray(1)
+            GL.glVertexAttribPointer(2,3,GL.GL_FLOAT,GL.GL_FALSE,stride,ctypes.c_void_p(16)); GL.glEnableVertexAttribArray(2)
+            GL.glVertexAttribPointer(3,1,GL.GL_FLOAT,GL.GL_FALSE,stride,ctypes.c_void_p(28)); GL.glEnableVertexAttribArray(3)
+            self._stvao.release()
+            self._st_upload_ok = True
+        except (Exception, OverflowError):
+            # 仅跳过 GL 星星绘制，不影响后续 skybox / overlay
+            self._st_upload_ok = False
+            self._st_cnt = 0
+            traceback.print_exc()
 
     # ═══ Paint ═══
     def paintGL(self):
-        w,h = self.width(),self.height()
-        if w<4 or h<4: return
-        if getattr(self, '_upload_pending', False):
-            self._upload_pending = False
-            self._upload_stars()
-        self._setup_view(w,h)
-        GL.glClear(GL.GL_COLOR_BUFFER_BIT|GL.GL_DEPTH_BUFFER_BIT)
-        self._draw_skybox()
-        self._draw_stars_gl()
-        self._draw_overlay()
-        self._last_paint_ms = 16  # FPS tracking for HUD
+        w, h = self.width(), self.height()
+        if w < 4 or h < 4:
+            return
+        # 注：不再因 _gl_ok=False 直接 return —— overlay 是 QPainter，不依赖 GL，
+        # 应始终绘制，保证即使 GL 初始化失败未及回退也有天体叠加层可见（绝不黑屏）。
+        try:
+            if getattr(self, '_upload_pending', False):
+                self._upload_pending = False
+                if self._gl_ok:
+                    self._upload_stars()
+            self._setup_view(w, h)
+            if self._gl_ok:
+                GL.glClear(GL.GL_COLOR_BUFFER_BIT | GL.GL_DEPTH_BUFFER_BIT)
+                self._draw_skybox()
+                self._draw_stars_gl()
+            self._draw_overlay()
+            self._last_paint_ms = 16  # FPS tracking for HUD
+        except (Exception, OverflowError):
+            # GL 绘制阶段任何未预期异常（含 OverflowError）：
+            # 关闭 GL 渲染并触发上层无缝回退到 2D 渲染器，避免未处理异常导致启动崩溃。
+            traceback.print_exc()
+            self._emit_fallback()
+            # 即便 GL 失败，也尽量把天体叠加层画出来，避免黑屏
+            if not self._overlay_failed:
+                try:
+                    self._draw_overlay()
+                except Exception:
+                    self._overlay_failed = True
 
     def _setup_view(self,w,h):
-        aspect=w/h if h>0 else 1; fov=90.0/max(0.3,self._view_scale)
-        self._proj=QMatrix4x4(); self._proj.perspective(fov,aspect,0.1,100)
-        self._view=QMatrix4x4()
-        self._view.lookAt(QVector3D(0,0,0),QVector3D(0,0,-1),QVector3D(0,1,0))
-        self._view.rotate(-self._rot_x+30,1,0,0); self._view.rotate(self._rot_z,0,1,0)
+        try:
+            aspect = (w / h) if (h and h > 0) else 1.0
+            # 防御：clamp 宽高比到合理范围，避免极端值
+            aspect = float(min(64.0, max(1.0 / 64.0, aspect)))
+            # 防御：view_scale 已在交互处 clamp，这里再 clamp 一次确保 perspective 安全
+            scale = float(min(8.0, max(0.3, self._view_scale)))
+            fov = float(min(160.0, max(1.0, 90.0 / scale)))
+            self._proj = QMatrix4x4()
+            self._proj.perspective(fov, aspect, 0.1, 100)
+            self._view = QMatrix4x4()
+            self._view.lookAt(QVector3D(0,0,0), QVector3D(0,0,-1), QVector3D(0,1,0))
+            self._view.rotate(-self._rot_x + 30, 1, 0, 0)
+            self._view.rotate(self._rot_z, 0, 1, 0)
+        except (Exception, OverflowError):
+            # 视图矩阵建立失败：退回默认单位矩阵，避免后续 map() 产生非有限坐标
+            self._proj = QMatrix4x4()
+            self._view = QMatrix4x4()
+            traceback.print_exc()
 
     def _draw_skybox(self):
+        if not hasattr(self, '_skp'): return
         GL.glDepthMask(GL.GL_FALSE); self._skp.bind()
         self._skp.setUniformValue("uProjection",self._proj); self._skp.setUniformValue("uView",self._view)
         self._skp.setUniformValue("uSunAltitude",self._sun["altitude"] if self._sun else -90)
@@ -233,6 +334,7 @@ class GLHybridChart(QOpenGLWidget):
 
     def _draw_stars_gl(self):
         if not hasattr(self,'_st_cnt') or self._st_cnt==0: return
+        if not hasattr(self, '_sp'): return
         self._sp.bind()
         self._sp.setUniformValue("uProjection",self._proj); self._sp.setUniformValue("uView",self._view)
         self._sp.setUniformValue("uPointScale",max(0.3,self._view_scale)); self._sp.setUniformValue("uTime",self._time)
@@ -327,11 +429,11 @@ class GLHybridChart(QOpenGLWidget):
 
     def _ov_dso(self,p,w,h):
         if not self._show_dso or not config.is_pro: return
+        lst=self._approx_lst()
         for obj in self._dsos:
             if isinstance(obj,(list,tuple)): continue
             oid=obj.get("id",""); name=obj.get("name","")
             ra=obj.get("ra",0); dec=obj.get("dec",0)
-            lst=self._approx_lst()
             ha=lst-ra/15.0; ha=ha%24
             if ha>12: ha-=24
             ha_deg=ha*15
@@ -351,6 +453,9 @@ class GLHybridChart(QOpenGLWidget):
         from app.config import config
         dt = datetime.now()
         jd = SkyCalculator._julian_day(dt)
+        # 防御：拒绝非有限 JD，避免后续乘除产生溢出/NaN
+        if not isinstance(jd, (int, float)) or not math.isfinite(jd):
+            return 0.0
         gst = 280.46061837 + 360.98564736629 * (jd - 2451545.0)
         gst = gst % 360
         lst = gst + config.longitude

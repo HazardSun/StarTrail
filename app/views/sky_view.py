@@ -385,11 +385,14 @@ class SkyView(QWidget):
             self.star_chart.set_camera_fov(params)
 
     def _build_chart(self, parent):
+        # 保存布局引用，供运行时 GL 初始化失败回退时替换 widget 使用
+        self._chart_layout = parent
         use_gl = config.pro_settings.get("gl_renderer", False)
         if use_gl:
             try:
                 from app.widgets.gl_hybrid_chart import GLHybridChart
                 self.star_chart = GLHybridChart()
+                self.star_chart.gl_init_failed.connect(self._fallback_to_2d)
             except Exception:
                 from app.widgets.star_chart import StarChart
                 self.star_chart = StarChart()
@@ -397,6 +400,49 @@ class SkyView(QWidget):
             from app.widgets.star_chart import StarChart
             self.star_chart = StarChart()
         parent.addWidget(self.star_chart, 1)
+
+    def _fallback_to_2d(self):
+        """GL 初始化失败时，将星空控件无缝替换为纯 2D QPainter 渲染器 StarChart。
+
+        用 QTimer.singleShot 延迟到当前事件处理完成后再做布局替换，
+        避免在 initializeGL 执行中途删除/替换自身控件引发不稳定。
+        """
+        QTimer.singleShot(0, self._do_fallback_to_2d)
+
+    def _do_fallback_to_2d(self):
+        from app.widgets.gl_hybrid_chart import GLHybridChart
+        # 防止重复回退（延迟期间可能已被替换）
+        if not isinstance(self.star_chart, GLHybridChart):
+            return
+        old = self.star_chart
+        layout = self._chart_layout
+        layout.removeWidget(old)
+
+        from app.widgets.star_chart import StarChart
+        new = StarChart()
+
+        # 同步数据，避免回退后星空空白要等 refresh
+        for attr in ("_stars", "_planets", "_sun", "_moon",
+                     "_satellites", "_aircraft", "_dsos", "_const_lines"):
+            setattr(new, attr, getattr(old, attr, []))
+
+        # 同步显示开关（set_show 接口两者都有）
+        for k in ("stars", "planets", "sun_moon", "satellites", "aircraft",
+                  "dso", "dso_nebula", "dso_cluster", "dso_galaxy",
+                  "constellations"):
+            new.set_show(k, getattr(old, f"_show_{k}", True))
+
+        # 同步设备与相机视场
+        new._device_index = old._device_index
+        new._device_config = old._device_config
+        new.set_camera_fov(old._camera_fov)
+
+        layout.addWidget(new, 1)
+        self.star_chart = new
+
+        old.deleteLater()
+        new.refresh()  # 重新拉取最新数据
+        new.update()
 
     def _build_info_bar(self, parent):
         bar = QFrame()

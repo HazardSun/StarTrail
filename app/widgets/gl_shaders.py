@@ -74,10 +74,6 @@ uniform vec3 uHorizonColor;
 uniform float uMilkyWayAlpha;
 uniform float uSunAltitude;
 
-layout(std140) uniform GalaxySampler {
-    vec4 galaxyPoints[1024];
-};
-
 vec3 hash33(vec3 p) {
     p = fract(p * vec3(443.8975, 397.2973, 491.1871));
     p += dot(p, p.yxz + 19.19);

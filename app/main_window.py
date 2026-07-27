@@ -189,6 +189,13 @@ class MainWindow(QWidget):
 
         self._setup_ui()
         self.loading = LoadingOverlay(self.content, "星迹加载中...")
+
+        # 后台预加载星历（de421.bsp，约 16MB），避免首次切到预报/日历视图时主线程加载
+        from app.core.background_worker import run_in_background
+        from app.api.astronomy_api import SkyCalculator
+        from datetime import datetime
+        run_in_background(lambda: (SkyCalculator().get_bright_stars_altaz(datetime.now(), 5.5), None))
+
         QTimer.singleShot(50, self._lazy_init)
 
     def _lazy_init(self):
@@ -299,7 +306,7 @@ class MainWindow(QWidget):
 
         sidebar_layout.addWidget(self._sidebar_scroll, 1)
 
-        version = QLabel("v1.0.2")
+        version = QLabel("v1.1.0")
         version.setFont(Theme.caption())
         version.setStyleSheet(f"color: {Theme.TEXT_MUTED}; padding: 8px;")
         version.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -344,11 +351,11 @@ class MainWindow(QWidget):
         if new_w != self._sidebar_width:
             self._sidebar_width = new_w
             self.sidebar.setFixedWidth(new_w)
-            config.pro_settings["sidebar_width"] = new_w
 
     def _on_resize_release(self):
-        # 松手后持久化宽度，重启后保持
+        # 松手后持久化宽度，重启后保持（拖拽中不再每次写配置，避免抖动）
         try:
+            config.pro_settings["sidebar_width"] = self._sidebar_width
             config.save()
         except Exception:
             pass

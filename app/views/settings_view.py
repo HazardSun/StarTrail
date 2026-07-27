@@ -389,7 +389,7 @@ class SettingsView(QWidget):
         card = self._make_card("ℹ️ 关于星迹")
 
         about = (
-            "星迹 StarTrail v1.0.2\n\n"
+            "星迹 StarTrail v1.1.0\n\n"
             "基于 Skyfield 天文计算引擎的桌面观星工具\n"
             "调用开放 API 获取实时天文与天气数据\n\n"
             "核心技术:\n"

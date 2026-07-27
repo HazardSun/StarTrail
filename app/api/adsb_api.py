@@ -310,7 +310,7 @@ def fetch_aircraft(dt: Optional[datetime] = None):
                 if plon is None or plat is None or palt is None or on_ground:
                     continue
 
-                aircraft_alt_m = palt * 0.3048
+                aircraft_alt_m = palt
                 tx, ty, tz = _geodetic_to_ecef(plat, plon, aircraft_alt_m)
                 alt_deg, az_deg, dist_m = _ecef_to_altaz(ox, oy, oz, tx, ty, tz, lat, lon)
 
@@ -325,13 +325,13 @@ def fetch_aircraft(dt: Optional[datetime] = None):
                     "airline": airline or country,
                     "model": model or "未知",
                     "altitude_m": round(aircraft_alt_m, 0),
-                    "altitude_ft": round(palt, 0),
+                    "altitude_ft": round(palt / 0.3048, 0),
                     "altitude": round(alt_deg, 1),
                     "azimuth": round(az_deg, 1),
                     "distance_km": round(dist_m / 1000, 1),
                     "velocity_kmh": round(velocity * 3.6, 0) if velocity else 0,
                     "heading": round(heading, 0) if heading else 0,
-                    "vert_rate_fpm": round(vert_rate, 0) if vert_rate else 0,
+                    "vert_rate_fpm": round(vert_rate * 196.85, 0) if vert_rate else 0,
                     "lat": plat,
                     "lon": plon,
                 })

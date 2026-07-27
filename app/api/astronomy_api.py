@@ -673,49 +673,33 @@ class SkyCalculator:
         moon = self.get_moon_times(dt)
         moon_phase = self.get_moon_phase(dt)
 
-        sunset_str = sun.get("sunset", "18:00")
-        sr_h, sr_m = map(int, sunset_str.split(":"))
+        # 日落 / 日出时刻（字符串如 "17:19" / "06:40"）
+        sh, sm = map(int, sun.get("sunset", "0:0").split(":"))    # 日落小时
+        rh, rm = map(int, sun.get("sunrise", "6:0").split(":"))   # 日出小时
 
-        astro_dark_h = sr_h + 1.5
-        astro_dark = max(sr_h + 1, int(astro_dark_h))
+        # 观测窗口从日落后约 1.5h（天文昏影结束）开始
+        window_start = sh + 1.5
 
-        moonrise_str = moon.get("moonrise", "06:00")
-        mr_h, _ = map(int, moonrise_str.split(":"))
-
-        moonset_str = moon.get("moonset", "18:00")
-        ms_h, _ = map(int, moonset_str.split(":"))
+        # 窗口结束钳到次日日出前约 1.5h（天文晨光开始前）
+        sunrise_next = rh if rh > sh else rh + 24
+        window_end = min(24, sunrise_next - 1.5)
 
         mp = moon_phase.get("phase", 0)
-        # moon_darkness: 0=满月(最亮) 1=新月(最暗)。满月月光强，需收敛观星窗口。
+        # moon_darkness: 0=满月(最亮) 1=新月(最暗)
         moon_darkness = abs(mp - 0.5) * 2
 
-        window_start = astro_dark
-        window_end = 24
-
-        if moon_darkness < 0.7:
-            if ms_h > sr_h and ms_h < 24:
-                window_end = ms_h
-            elif mr_h < sr_h:
-                window_end = 24
-            else:
-                window_end = max(sr_h + 1, mr_h - 1)
+        # 防止窗口倒挂（如高纬度夏季极昼），避免崩溃
+        if window_start >= window_end:
+            window_start = window_end
+            duration = 0.0
+            quality = "差"
         else:
-            window_end = 24
-
-        sunrise_next = sr_h if sr_h > 0 else 6
-        if window_start >= sunrise_next:
-            window_start = max(window_start, sr_h + 1)
-
-        if window_end > 24:
-            window_end = 24
-        if window_start < 0:
-            window_start = 0
+            duration = window_end - window_start
+            quality = "优" if duration > 5 else "良" if duration > 2 else "差"
 
         start_str = f"{int(window_start):02d}:{int((window_start % 1) * 60):02d}"
         end_str = f"{int(window_end):02d}:{int((window_end % 1) * 60):02d}"
-        duration = window_end - window_start
 
-        quality = "优" if duration > 5 else "良" if duration > 2 else "差"
         return {
             "start": start_str,
             "end": end_str,

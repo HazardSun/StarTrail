@@ -421,11 +421,26 @@ class ForecastView(QWidget):
             self._update_pro_data()
 
     def _refresh_data(self):
-        self._cached_moon_phase = sky.get_moon_phase()
+        self._fetch_moon_phase_async()
         self._update_astronomy()
         QTimer.singleShot(0, self._update_weather)
         if config.is_pro:
             QTimer.singleShot(100, self._update_pro_data)
+
+    def _fetch_moon_phase_async(self):
+        """月相计算较重（含 Skyfield），移至后台执行，避免主线程同步阻塞。"""
+        from app.core.background_worker import run_in_background
+
+        def _fetch():
+            return sky.get_moon_phase()
+
+        def _on_done(mp):
+            self._cached_moon_phase = mp or {}
+            self._update_moon_widgets()
+            if config.is_pro and hasattr(self, "pro_info"):
+                self._update_pro_data()
+
+        run_in_background(_fetch, on_finished=_on_done, on_error=lambda e: None)
 
     def _update_weather(self):
         now = datetime.now().timestamp()
@@ -554,11 +569,16 @@ class ForecastView(QWidget):
             self._precip_labels[label].setText(text)
             self._precip_labels[label].setStyleSheet(f"color: {color}; font-size: 12px; font-weight: bold;")
 
+    def _update_moon_widgets(self):
+        moon = getattr(self, '_cached_moon_phase', {})
+        if not moon:
+            return
+        self.moon_icon.setText(moon.get("icon", ""))
+        self.moon_name.setText(moon.get("name", ""))
+        self.moon_illum.setText(f"照明度: {moon.get('illumination', 0)}")
+
     def _update_astronomy(self):
-        moon = getattr(self, '_cached_moon_phase', {}) or sky.get_moon_phase()
-        self.moon_icon.setText(moon["icon"])
-        self.moon_name.setText(moon["name"])
-        self.moon_illum.setText(f"照明度: {moon['illumination']}")
+        self._update_moon_widgets()
 
         from app.core.background_worker import run_in_background
 
@@ -604,8 +624,9 @@ class ForecastView(QWidget):
         data.append(f"单位制: {'公制' if config.pro_settings.get('units') == 'metric' else '英制'}")
         data.append(f"自动刷新: {'开' if config.pro_settings.get('auto_refresh') else '关'}")
 
-        moon = getattr(self, '_cached_moon_phase', {}) or sky.get_moon_phase()
-        data.append(f"月相参数: {moon['phase']:.3f} (0=新月, 0.5=满月)")
+        moon = getattr(self, '_cached_moon_phase', None)
+        if moon:
+            data.append(f"月相参数: {moon['phase']:.3f} (0=新月, 0.5=满月)")
 
         jd = sky.get_jd()
         mjd = sky.get_mjd()

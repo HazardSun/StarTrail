@@ -16,8 +16,8 @@ EXCLUDE = [
     "PySide6.QtDesigner", "PySide6.QtGraphs", "PySide6.QtGraphsWidgets",
     "PySide6.QtHelp", "PySide6.QtHttpServer", "PySide6.QtLocation",
     "PySide6.QtMultimedia", "PySide6.QtMultimediaWidgets",
-    "PySide6.QtNetworkAuth", "PySide6.QtNfc", "PySide6.QtOpenGL",
-    "PySide6.QtOpenGLWidgets", "PySide6.QtPdf", "PySide6.QtPdfWidgets",
+    "PySide6.QtNetworkAuth", "PySide6.QtNfc",
+    "PySide6.QtPdf", "PySide6.QtPdfWidgets",
     "PySide6.QtPositioning", "PySide6.QtPrintSupport", "PySide6.QtQuick",
     "PySide6.QtQuick3D", "PySide6.QtQuickControls2", "PySide6.QtQuickTest",
     "PySide6.QtQuickWidgets", "PySide6.QtRemoteObjects", "PySide6.QtScxml",
@@ -117,7 +117,7 @@ if proc.returncode == 0 and exe_path.exists():
     print(f"  Final size: {total_mb:.0f} MB")
     print("=" * 50)
 
-    zip_name = "StarTrail_v1.0.2.zip"
+    zip_name = "StarTrail_v1.1.0.zip"
     zip_path = BASE / zip_name
     if zip_path.exists():
         zip_path.unlink()
