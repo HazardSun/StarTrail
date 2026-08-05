@@ -2,6 +2,7 @@ from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel,
                                QFrame, QScrollArea, QPushButton, QComboBox,
                                QLineEdit, QCheckBox)
 from PySide6.QtCore import Qt, QTimer, Signal
+from app.core.shutdown import safe_single_shot
 
 from app.theme import Theme
 from app.config import config
@@ -23,9 +24,12 @@ class SettingsView(QWidget):
         scroll.setWidgetResizable(True)
         scroll.setStyleSheet(Theme.scroll_style())
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.viewport().setStyleSheet("background: transparent;")
 
-        content = QWidget()
-        content.setStyleSheet(f"background: {Theme.BG_PRIMARY};")
+        content = QFrame()
+        content.setObjectName("settingsContent")
+        content.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        content.setStyleSheet(f"QFrame#settingsContent {{ background: {Theme.BG_SECONDARY}; }}")
         self.main_layout = QVBoxLayout(content)
         self.main_layout.setContentsMargins(28, 24, 28, 24)
         self.main_layout.setSpacing(20)
@@ -53,11 +57,11 @@ class SettingsView(QWidget):
 
         title = QLabel("⚙️ 设置")
         title.setFont(Theme.h1())
-        title.setStyleSheet(f"color: {Theme.TEXT_PRIMARY};")
+        title.setStyleSheet(f"color: {Theme.TEXT_PRIMARY}; background: transparent;")
 
         subtitle = QLabel("自定义观星体验 · 所有设置自动保存")
         subtitle.setFont(Theme.body())
-        subtitle.setStyleSheet(f"color: {Theme.TEXT_SECONDARY};")
+        subtitle.setStyleSheet(f"color: {Theme.TEXT_SECONDARY}; background: transparent;")
 
         header_layout.addWidget(title)
         header_layout.addWidget(subtitle)
@@ -77,7 +81,7 @@ class SettingsView(QWidget):
 
         self.mode_hint = QLabel()
         self.mode_hint.setFont(Theme.caption())
-        self.mode_hint.setStyleSheet(f"color: {Theme.ACCENT};")
+        self.mode_hint.setStyleSheet(f"color: {Theme.ACCENT}; background: transparent;")
         card.content_layout().addWidget(self.mode_hint)
         self._update_mode_hint(config.mode)
 
@@ -114,7 +118,7 @@ class SettingsView(QWidget):
 
         lbl = QLabel("城市")
         lbl.setFont(Theme.caption())
-        lbl.setStyleSheet(f"color: {Theme.TEXT_MUTED};")
+        lbl.setStyleSheet(f"color: {Theme.TEXT_MUTED}; background: transparent;")
         lbl.setFixedWidth(60)
         row.insertWidget(0, lbl)
 
@@ -122,12 +126,12 @@ class SettingsView(QWidget):
 
         self.coord_label = QLabel(f"纬度: {config.latitude}°N  |  经度: {config.longitude}°E")
         self.coord_label.setFont(Theme.caption())
-        self.coord_label.setStyleSheet(f"color: {Theme.TEXT_MUTED};")
+        self.coord_label.setStyleSheet(f"color: {Theme.TEXT_MUTED}; background: transparent;")
         card.content_layout().addWidget(self.coord_label)
 
         self.locate_status = QLabel("")
         self.locate_status.setFont(Theme.caption())
-        self.locate_status.setStyleSheet(f"color: {Theme.TEXT_MUTED};")
+        self.locate_status.setStyleSheet(f"color: {Theme.TEXT_MUTED}; background: transparent;")
         card.content_layout().addWidget(self.locate_status)
 
         card.content_layout().addSpacing(8)
@@ -137,7 +141,7 @@ class SettingsView(QWidget):
 
         light_lbl = QLabel("光污染")
         light_lbl.setFont(Theme.caption())
-        light_lbl.setStyleSheet(f"color: {Theme.TEXT_MUTED};")
+        light_lbl.setStyleSheet(f"color: {Theme.TEXT_MUTED}; background: transparent;")
         light_lbl.setFixedWidth(60)
         light_row.addWidget(light_lbl)
 
@@ -152,7 +156,7 @@ class SettingsView(QWidget):
 
         light_desc = QLabel("Bortle 1-2  ·  无光污染")
         light_desc.setFont(Theme.caption())
-        light_desc.setStyleSheet(f"color: {Theme.TEXT_MUTED};")
+        light_desc.setStyleSheet(f"color: {Theme.TEXT_MUTED}; background: transparent;")
         light_row.addWidget(light_desc)
         self._light_desc = light_desc
 
@@ -164,9 +168,9 @@ class SettingsView(QWidget):
         btn.setEnabled(False)
         btn.setText("定位中...")
         self.locate_status.setText("正在通过 IP 获取位置（VPN 下可能不准确）...")
-        self.locate_status.setStyleSheet(f"color: {Theme.TEXT_MUTED};")
+        self.locate_status.setStyleSheet(f"color: {Theme.TEXT_MUTED}; background: transparent;")
 
-        QTimer.singleShot(50, lambda: self._do_auto_locate(btn))
+        safe_single_shot(50, lambda: self._do_auto_locate(btn))
 
     def _do_auto_locate(self, btn):
         from app.core.background_worker import run_in_background
@@ -180,38 +184,39 @@ class SettingsView(QWidget):
                 warning = get_location_warning()
                 if city:
                     idx = self.city_combo.findText(city)
-                    if idx >= 0:
-                        self.city_combo.setCurrentIndex(idx)
-                    else:
-                        # 城市不在内置列表中：以文本回显，避免静默丢弃定位结果
-                        self.city_combo.setCurrentText(city)
+                    if idx < 0:
+                        # 城市不在内置列表中：必须先 addItem 再选中——
+                        # 非可编辑 QComboBox 的 setCurrentText 对不存在的项是空操作，
+                        # 会造成「配置已改、下拉框仍显示旧城市」的不一致。
+                        self.city_combo.addItem(city)
+                        idx = self.city_combo.count() - 1
+                    self.city_combo.setCurrentIndex(idx)
                     config.city_name = city
                     config.latitude = lat
                     config.longitude = lon
                     config.save()
-                    self.city_combo.setCurrentText(config.city_name)
                     self.coord_label.setText(f"纬度: {lat}°N  |  经度: {lon}°E")
                     if warning:
                         self.locate_status.setText(warning)
-                        self.locate_status.setStyleSheet(f"color: {Theme.WARNING};")
+                        self.locate_status.setStyleSheet(f"color: {Theme.WARNING}; background: transparent;")
                     else:
                         self.locate_status.setText(f"已定位到: {config.city_name}")
-                        self.locate_status.setStyleSheet(f"color: {Theme.SUCCESS};")
+                        self.locate_status.setStyleSheet(f"color: {Theme.SUCCESS}; background: transparent;")
                 else:
                     # city 为 None：检测到 VPN/代理，已保留手动位置，仅提示
                     self.locate_status.setText(warning or "已保留手动设置的位置")
-                    self.locate_status.setStyleSheet(f"color: {Theme.WARNING};")
+                    self.locate_status.setStyleSheet(f"color: {Theme.WARNING}; background: transparent;")
                 btn.setEnabled(True)
                 btn.setText("🌐 自动定位")
             except Exception as ex:
                 self.locate_status.setText(f"定位失败: {ex}")
-                self.locate_status.setStyleSheet(f"color: {Theme.DANGER};")
+                self.locate_status.setStyleSheet(f"color: {Theme.DANGER}; background: transparent;")
                 btn.setEnabled(True)
                 btn.setText("🌐 自动定位")
 
         run_in_background(_fetch, on_finished=_on_done, on_error=lambda e: (
             self.locate_status.setText(f"定位失败: {e}"),
-            self.locate_status.setStyleSheet(f"color: {Theme.DANGER};"),
+            self.locate_status.setStyleSheet(f"color: {Theme.DANGER}; background: transparent;"),
             btn.setEnabled(True),
             btn.setText("🌐 自动定位")
         ))
@@ -228,7 +233,7 @@ class SettingsView(QWidget):
 
         nasa_hint = QLabel("💡 https://api.nasa.gov 免费注册 · DEMO_KEY 每日限额 30 次")
         nasa_hint.setFont(Theme.caption())
-        nasa_hint.setStyleSheet(f"color: {Theme.TEXT_MUTED};")
+        nasa_hint.setStyleSheet(f"color: {Theme.TEXT_MUTED}; background: transparent;")
         nasa_hint.setWordWrap(True)
         card.content_layout().addWidget(nasa_hint)
 
@@ -243,7 +248,7 @@ class SettingsView(QWidget):
 
         weather_hint = QLabel("💡 https://openweathermap.org/api 免费注册 · 观星预报依赖此接口")
         weather_hint.setFont(Theme.caption())
-        weather_hint.setStyleSheet(f"color: {Theme.TEXT_MUTED};")
+        weather_hint.setStyleSheet(f"color: {Theme.TEXT_MUTED}; background: transparent;")
         weather_hint.setWordWrap(True)
         card.content_layout().addWidget(weather_hint)
 
@@ -255,7 +260,7 @@ class SettingsView(QWidget):
 
         lbl = QLabel(label)
         lbl.setFont(Theme.caption())
-        lbl.setStyleSheet(f"color: {Theme.TEXT_MUTED};")
+        lbl.setStyleSheet(f"color: {Theme.TEXT_MUTED}; background: transparent;")
         lbl.setFixedWidth(60)
         row.addWidget(lbl)
 
@@ -292,10 +297,10 @@ class SettingsView(QWidget):
         key = self.nasa_input.text().strip()
         btn.setEnabled(False)
         btn.setText("测试中...")
-        self.nasa_status.setStyleSheet(f"color: {Theme.TEXT_MUTED};")
+        self.nasa_status.setStyleSheet(f"color: {Theme.TEXT_MUTED}; background: transparent;")
         self.nasa_status.setText("")
 
-        QTimer.singleShot(50, lambda: self._do_test_nasa(btn))
+        safe_single_shot(50, lambda: self._do_test_nasa(btn))
 
     def _do_test_nasa(self, btn):
         from app.core.background_worker import run_in_background
@@ -308,16 +313,16 @@ class SettingsView(QWidget):
             ok, msg = res
             if ok:
                 self.nasa_status.setText("✓ 连接成功")
-                self.nasa_status.setStyleSheet(f"color: {Theme.SUCCESS};")
+                self.nasa_status.setStyleSheet(f"color: {Theme.SUCCESS}; background: transparent;")
             else:
                 self.nasa_status.setText(f"✗ {msg[:14]}")
-                self.nasa_status.setStyleSheet(f"color: {Theme.DANGER};")
+                self.nasa_status.setStyleSheet(f"color: {Theme.DANGER}; background: transparent;")
             btn.setEnabled(True)
             btn.setText("测试")
 
         run_in_background(_compute, on_finished=_on_done, on_error=lambda e: (
             self.nasa_status.setText("✗ 测试失败"),
-            self.nasa_status.setStyleSheet(f"color: {Theme.DANGER};"),
+            self.nasa_status.setStyleSheet(f"color: {Theme.DANGER}; background: transparent;"),
             btn.setEnabled(True), btn.setText("测试")
         ))
 
@@ -325,14 +330,14 @@ class SettingsView(QWidget):
         key = self.weather_input.text().strip()
         if not key:
             self.weather_status.setText("请先输入密钥")
-            self.weather_status.setStyleSheet(f"color: {Theme.WARNING};")
+            self.weather_status.setStyleSheet(f"color: {Theme.WARNING}; background: transparent;")
             return
         btn.setEnabled(False)
         btn.setText("测试中...")
-        self.weather_status.setStyleSheet(f"color: {Theme.TEXT_MUTED};")
+        self.weather_status.setStyleSheet(f"color: {Theme.TEXT_MUTED}; background: transparent;")
         self.weather_status.setText("")
 
-        QTimer.singleShot(50, lambda: self._do_test_weather(btn))
+        safe_single_shot(50, lambda: self._do_test_weather(btn))
 
     def _do_test_weather(self, btn):
         from app.core.background_worker import run_in_background
@@ -345,16 +350,16 @@ class SettingsView(QWidget):
             ok, msg = res
             if ok:
                 self.weather_status.setText("✓ 连接成功")
-                self.weather_status.setStyleSheet(f"color: {Theme.SUCCESS};")
+                self.weather_status.setStyleSheet(f"color: {Theme.SUCCESS}; background: transparent;")
             else:
                 self.weather_status.setText(f"✗ {msg[:12]}")
-                self.weather_status.setStyleSheet(f"color: {Theme.DANGER};")
+                self.weather_status.setStyleSheet(f"color: {Theme.DANGER}; background: transparent;")
             btn.setEnabled(True)
             btn.setText("测试")
 
         run_in_background(_compute, on_finished=_on_done, on_error=lambda e: (
             self.weather_status.setText("✗ 测试失败"),
-            self.weather_status.setStyleSheet(f"color: {Theme.DANGER};"),
+            self.weather_status.setStyleSheet(f"color: {Theme.DANGER}; background: transparent;"),
             btn.setEnabled(True), btn.setText("测试")
         ))
 
@@ -363,21 +368,21 @@ class SettingsView(QWidget):
 
         self.show_grid = QCheckBox("显示 RA/Dec 坐标网格")
         self.show_grid.setFont(Theme.body())
-        self.show_grid.setStyleSheet(f"color: {Theme.TEXT_PRIMARY};")
+        self.show_grid.setStyleSheet(f"color: {Theme.TEXT_PRIMARY}; background: transparent;")
         self.show_grid.setChecked(config.pro_settings.get("show_ra_dec_grid", True))
         self.show_grid.toggled.connect(lambda v: self._on_pro_setting("show_ra_dec_grid", v))
         self.pro_card.content_layout().addWidget(self.show_grid)
 
         self.show_dso = QCheckBox("显示深空天体 (DSO) 标记")
         self.show_dso.setFont(Theme.body())
-        self.show_dso.setStyleSheet(f"color: {Theme.TEXT_PRIMARY};")
+        self.show_dso.setStyleSheet(f"color: {Theme.TEXT_PRIMARY}; background: transparent;")
         self.show_dso.setChecked(config.pro_settings.get("show_dso", True))
         self.show_dso.toggled.connect(lambda v: self._on_pro_setting("show_dso", v))
         self.pro_card.content_layout().addWidget(self.show_dso)
 
         self.auto_refresh = QCheckBox("自动刷新数据")
         self.auto_refresh.setFont(Theme.body())
-        self.auto_refresh.setStyleSheet(f"color: {Theme.TEXT_PRIMARY};")
+        self.auto_refresh.setStyleSheet(f"color: {Theme.TEXT_PRIMARY}; background: transparent;")
         self.auto_refresh.setChecked(config.pro_settings.get("auto_refresh", False))
         self.auto_refresh.toggled.connect(lambda v: self._on_pro_setting("auto_refresh", v))
         self.pro_card.content_layout().addWidget(self.auto_refresh)
@@ -389,7 +394,7 @@ class SettingsView(QWidget):
         card = self._make_card("ℹ️ 关于星迹")
 
         about = (
-            "星迹 StarTrail v1.1.0\n\n"
+            "星迹 StarTrail v1.2.0\n\n"
             "基于 Skyfield 天文计算引擎的桌面观星工具\n"
             "调用开放 API 获取实时天文与天气数据\n\n"
             "核心技术:\n"
@@ -409,7 +414,7 @@ class SettingsView(QWidget):
         )
         about_label = QLabel(about)
         about_label.setFont(Theme.body())
-        about_label.setStyleSheet(f"color: {Theme.TEXT_MUTED}; line-height: 1.6;")
+        about_label.setStyleSheet(f"color: {Theme.TEXT_MUTED}; line-height: 1.6; background: transparent;")
         about_label.setWordWrap(True)
         card.content_layout().addWidget(about_label)
 
@@ -441,12 +446,26 @@ class SettingsView(QWidget):
         self._light_desc.setText(descs.get(level, ""))
 
     def _on_key_changed(self, key, value):
+        # textChanged 每敲一个字符就触发，直接 save() 会造成每键一次磁盘写入。
+        # 这里只更新内存值，落盘统一由 600ms 防抖定时器完成。
         config.api_keys[key] = value.strip()
-        config.save()
+        if not hasattr(self, "_key_save_timer"):
+            self._key_save_timer = QTimer(self)
+            self._key_save_timer.setSingleShot(True)
+            self._key_save_timer.timeout.connect(config.save)
+        self._key_save_timer.start(600)
 
     def _on_pro_setting(self, key, value):
         config.pro_settings[key] = value
         config.save()
+
+    def hideEvent(self, event):
+        # 离开设置页时立即把待写入的 API 密钥落盘，避免防抖窗口内切页丢失
+        timer = getattr(self, "_key_save_timer", None)
+        if timer is not None and timer.isActive():
+            timer.stop()
+            config.save()
+        super().hideEvent(event)
 
     def on_show(self):
         self.pro_card.setVisible(config.is_pro)

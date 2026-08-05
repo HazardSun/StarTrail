@@ -1,4 +1,5 @@
 import math
+import re
 from datetime import datetime, date, timedelta
 
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel,
@@ -12,19 +13,15 @@ from app.config import config
 from app.api.astronomy_api import (sky, EVENT_TYPE_COLORS,
                                       get_hemisphere_label, get_visible_hemisphere)
 from app.api.location_api import get_nearby_sites
+from app.widgets.ui_kit import SegmentedControl
 
 CELL_SIZE = 72
 HEADER_HEIGHT = 36
-
-
-def _c(hex_color, alpha=255):
-    c = QColor(hex_color)
-    if alpha < 255:
-        c.setAlpha(alpha)
-    return c
+WEEKDAY_CN = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
 
 
 class CalendarCell(QWidget):
+    """单日格子：日期 + 事件类型圆点 + 悬浮提示。"""
     clicked = Signal(int)
 
     def __init__(self, day, is_today, is_current_month, parent=None):
@@ -34,86 +31,134 @@ class CalendarCell(QWidget):
         self.is_current_month = is_current_month
         self.is_selected = False
         self.events = []
-        self.setFixedSize(CELL_SIZE, CELL_SIZE)
+        self._rendered = []
+        self._extra = 0
+        self._hover = False
+        # 最小宽度 52：保证 7 列日历在 1100px 最小窗口下不被裁切
+        self.setMinimumSize(52, 62)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setMouseTracking(True)
+
+    def set_events(self, events):
+        self.events = events or []
+        self._rendered = []
+        for e in self.events[:3]:
+            detail = e.get("detail", "") or ""
+            m = re.search(r"(?:食甚|朔|望)\s*(\d{1,2}:\d{2})", detail)
+            self._rendered.append({
+                "title": e["title"],
+                "type": e["type"],
+                "time": m.group(1) if m else None,
+            })
+        if self.events:
+            tips = []
+            for e in self.events[:6]:
+                d = e.get("detail", "") or ""
+                tips.append(f"· {e['title']}" + (f"｜{d[:40]}" if d else ""))
+            self.setToolTip(f"{self.day}日\n" + "\n".join(tips))
+        else:
+            self.setToolTip("")
 
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-
         rect = self.rect()
-        bg = Theme.BG_PRIMARY if self.is_current_month else Theme.BG_SECONDARY
-        painter.fillRect(rect, QColor(bg))
+        r = 10
 
-        has_events = bool(self.events)
-        primary_color = None
-        extra_colors = []
-        if has_events:
-            seen = []
-            for e in self.events:
-                ct = e["type"]
-                if ct not in seen and len(seen) < 3:
-                    seen.append(ct)
-                    extra_colors.append(EVENT_TYPE_COLORS.get(ct, Theme.ACCENT))
-            primary_color = extra_colors[0]
-
-        cx = rect.center().x()
-        cy = rect.center().y() - 6
-        circle_r = min(rect.width(), rect.height()) * 0.32
-
+        # ── 背景（透明为主，不再填纯黑） ──
         if self.is_selected:
-            sel = QColor(Theme.ACCENT)
-            sel.setAlpha(22)
-            painter.fillRect(rect, sel)
-            pen = QPen(_c(Theme.ACCENT, 60), 1)
+            # 选中态：极淡的 accent 底色 + 圆角
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QBrush(Theme.qcolor(Theme.ACCENT, 18)))
+            painter.drawRoundedRect(rect.adjusted(2, 2, -2, -2), r, r)
+        elif self._hover and self.is_current_month:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QBrush(Theme.qcolor(Theme.BG_ELEVATED)))
+            painter.drawRoundedRect(rect.adjusted(2, 2, -2, -2), r, r)
+        # else: 完全透明，透出容器背景
+
+        # ── 选中描边 ──
+        if self.is_selected:
+            pen = QPen(Theme.qcolor(Theme.ACCENT, 140), 1.5)
             painter.setPen(pen)
             painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawRoundedRect(rect.adjusted(2, 2, -2, -2), 4, 4)
+            painter.drawRoundedRect(rect.adjusted(2, 2, -2, -2), r, r)
 
-        if self.is_today and not has_events:
+        # ── 今日日期圆点标记（左侧小圆点，不挡数字） ──
+        if self.is_today and not self.is_selected:
+            dot_color = QColor(Theme.ACCENT)
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QBrush(QColor(Theme.ACCENT)))
-            painter.drawEllipse(QRectF(cx - circle_r, cy - circle_r, circle_r * 2, circle_r * 2))
-            painter.setPen(QPen(Qt.GlobalColor.white))
+            painter.setBrush(QBrush(dot_color))
+            painter.drawEllipse(QRectF(10, 10, 8, 8))
 
-        elif has_events:
-            c = QColor(primary_color)
-            painter.setPen(Qt.PenStyle.NoPen)
-            glow = QColor(c)
-            glow.setAlpha(20)
-            painter.setBrush(QBrush(glow))
-            painter.drawEllipse(QRectF(cx - circle_r - 3, cy - circle_r - 3,
-                                       circle_r * 2 + 6, circle_r * 2 + 6))
-            painter.setBrush(QBrush(c))
-            painter.drawEllipse(QRectF(cx - circle_r, cy - circle_r, circle_r * 2, circle_r * 2))
-
-            if self.is_today:
-                ring = QPen(QColor(Theme.ACCENT), 2)
-                painter.setPen(ring)
-                painter.setBrush(Qt.BrushStyle.NoBrush)
-                painter.drawEllipse(QRectF(cx - circle_r - 1, cy - circle_r - 1,
-                                           circle_r * 2 + 2, circle_r * 2 + 2))
-
-            if len(extra_colors) > 1:
-                for i, ec in enumerate(extra_colors[1:], 1):
-                    angle = 90 + i * 60
-                    rad = math.radians(angle)
-                    dx = cx + (circle_r + 2) * math.cos(rad)
-                    dy = cy + (circle_r + 2) * math.sin(rad)
-                    painter.setPen(Qt.PenStyle.NoPen)
-                    painter.setBrush(QBrush(QColor(ec)))
-                    painter.drawEllipse(QRectF(dx - 3, dy - 3, 6, 6))
-
-            painter.setPen(QPen(Qt.GlobalColor.white))
-
+        # ── 日期数字 ──
+        painter.setFont(Theme.font(14, bold=self.is_today or self.is_selected))
+        if self.is_today or self.is_selected:
+            painter.setPen(QPen(QColor(Theme.ACCENT)))
         else:
-            painter.setPen(QPen(
-                _c(Theme.TEXT_PRIMARY, 180 if self.is_current_month else 80)
-            ))
+            c = Theme.TEXT_PRIMARY if self.is_current_month else Theme.TEXT_MUTED
+            painter.setPen(QPen(QColor(c)))
+        num_x = 24 if self.is_today and not self.is_selected else 12
+        num_rect = QRectF(num_x, 7, 34, 22)
+        painter.drawText(
+            num_rect,
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            str(self.day),
+        )
 
-        painter.setFont(Theme.font(10, bold=(self.is_today or has_events)))
-        tw = QFontMetrics(painter.font()).horizontalAdvance(str(self.day))
-        painter.drawText(int(cx - tw / 2), int(cy + 5), str(self.day))
+        # ── 事件文字行 ──
+        if self._rendered:
+            font = Theme.tiny()
+            fm = QFontMetrics(font)
+            line_h = 15
+            max_w = rect.width() - 12
+            line_y = 31
+            avail = rect.height() - line_y - 3
+            fit = max(0, int(avail // line_h))
+            n_events = len(self._rendered)
+            extra_total = len(self.events) - n_events
+            if fit >= n_events and extra_total == 0:
+                show_n, show_more = n_events, 0
+            elif fit <= 0:
+                show_n, show_more = 0, 0
+            else:
+                show_n = min(n_events, fit - 1)
+                show_more = len(self.events) - show_n
+                if show_more <= 0:
+                    show_n, show_more = min(n_events, fit), 0
+
+            for item in self._rendered[:show_n]:
+                color = QColor(EVENT_TYPE_COLORS.get(item["type"], Theme.ACCENT))
+                dot_r = 3
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QBrush(color))
+                painter.drawEllipse(QRectF(14 - dot_r, line_y + line_h / 2 - dot_r,
+                                           dot_r * 2, dot_r * 2))
+                label = item["title"]
+                if item["time"]:
+                    label += f" {item['time']}"
+                el = fm.elidedText(label, Qt.TextElideMode.ElideRight, int(max_w - 20))
+                painter.setFont(font)
+                painter.setPen(QPen(color))
+                painter.drawText(
+                    QRectF(20, line_y, max_w - 20, line_h),
+                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                    el,
+                )
+                line_y += line_h
+            if show_more > 0:
+                painter.setFont(font)
+                painter.setPen(QPen(QColor(Theme.TEXT_MUTED)))
+                painter.drawText(
+                    QRectF(14, line_y, max_w, line_h),
+                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                    f"+{show_more} 更多",
+                )
+            elif fit == 0 and self.events:
+                color = QColor(EVENT_TYPE_COLORS.get(self._rendered[0]["type"], Theme.ACCENT))
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QBrush(color))
+                painter.drawEllipse(QRectF(rect.width() - 16, 12, 7, 7))
 
         painter.end()
 
@@ -121,48 +166,19 @@ class CalendarCell(QWidget):
         self.clicked.emit(self.day)
 
     def enterEvent(self, event):
+        self._hover = True
         self.update()
 
     def leaveEvent(self, event):
+        self._hover = False
         self.update()
-
-
-class MonthHeader(QWidget):
-    prev_clicked = Signal()
-    next_clicked = Signal()
-    today_clicked = Signal()
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setFixedHeight(64)
-
-    def paintEvent(self, event):
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        rect = self.rect()
-        painter.fillRect(rect, QColor(Theme.BG_SECONDARY))
-
-        painter.setPen(QPen(_c(Theme.DIVIDER, 80), 1))
-        painter.drawLine(0, rect.height() - 1, rect.width(), rect.height() - 1)
-
-        painter.end()
-
-    def mousePressEvent(self, event):
-        x = event.position().x()
-        w = self.width()
-        if x < 50:
-            self.prev_clicked.emit()
-        elif x > w - 50:
-            self.next_clicked.emit()
-        elif w / 2 - 60 < x < w / 2 + 60:
-            self.today_clicked.emit()
 
 
 class DayHeader(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setFixedHeight(HEADER_HEIGHT)
-        self.days = ["日", "一", "二", "三", "四", "五", "六"]
+        self.days = ["一", "二", "三", "四", "五", "六", "日"]
 
     def paintEvent(self, event):
         painter = QPainter(self)
@@ -173,15 +189,128 @@ class DayHeader(QWidget):
         painter.setFont(Theme.caption())
         cell_w = rect.width() / 7
         for i, d in enumerate(self.days):
-            x = int(i * cell_w + cell_w / 2)
-            c = Theme.DANGER if i in (0, 6) else Theme.TEXT_MUTED
+            # 周一为第一列；周末(六、日)用警示色微提示
+            is_weekend = i in (5, 6)
+            c = Theme.WARNING if is_weekend else Theme.TEXT_MUTED
             painter.setPen(QPen(QColor(c), 1))
-            painter.drawText(QRectF(i * cell_w, 0, cell_w, rect.height()),
-                             Qt.AlignmentFlag.AlignCenter, d)
+            painter.drawText(
+                QRectF(i * cell_w, 0, cell_w, rect.height()),
+                Qt.AlignmentFlag.AlignCenter, d,
+            )
 
-        painter.setPen(QPen(_c(Theme.DIVIDER, 60), 1))
+        painter.setPen(QPen(Theme.qcolor(Theme.DIVIDER, 60), 1))
         painter.drawLine(0, rect.height() - 1, rect.width(), rect.height() - 1)
         painter.end()
+
+
+class EventCard(QFrame):
+    """可点击的天象卡片：点击跳转到对应日期。"""
+    clicked = Signal(dict)
+
+    @staticmethod
+    def _rgba(hex_color: str, alpha_hex: str) -> str:
+        """将 #RRGGBB + 两位十六进制透明度转为 rgba(r,g,b,a)。
+
+        Qt 不支持 CSS 的 #RRGGBBAA 写法（会按 #AARRGGBB 解析导致颜色错误），
+        必须用 rgba() 函数式。
+        """
+        h = hex_color.lstrip("#")
+        r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+        a = int(alpha_hex, 16) / 255.0
+        return f"rgba({r},{g},{b},{a:.2f})"
+
+    def __init__(self, event, color, show_hemi=False, day_tag=None, parent=None):
+        super().__init__(parent)
+        self.setObjectName("card")
+        self.setStyleSheet(Theme.card_style())
+        self._event = event
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._build(color, show_hemi, day_tag)
+
+    def _build(self, color, show_hemi, day_tag):
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(14)
+
+        accent = QFrame()
+        accent.setFixedWidth(4)
+        accent.setStyleSheet(f"background: {color}; border-radius: 2px;")
+        layout.addWidget(accent)
+
+        text = QVBoxLayout()
+        text.setSpacing(4)
+
+        title = QLabel(self._event["title"])
+        title.setFont(Theme.font(15, bold=True))
+        title.setStyleSheet(f"color: {Theme.TEXT_PRIMARY}; background: transparent;")
+        text.addWidget(title)
+
+        # 元信息行
+        meta_parts = []
+        if day_tag is not None:
+            meta_parts.append(f"{self._event['date']}（{day_tag}日）")
+        else:
+            meta_parts.append(self._event["date"])
+        meta_parts.append(self._event["type"])
+        meta = QLabel("  ·  ".join(meta_parts))
+        meta.setFont(Theme.caption())
+        meta.setStyleSheet(f"color: {Theme.TEXT_MUTED}; background: transparent;")
+        text.addWidget(meta)
+
+        # 详情：日/月食按「 · 」分行，其余整段换行
+        detail = self._event.get("detail", "")
+        is_eclipse = self._event["type"] in ("日食", "月食")
+        if detail:
+            if is_eclipse and " · " in detail:
+                for part in detail.split(" · "):
+                    part = part.strip()
+                    if not part:
+                        continue
+                    dl = QLabel("• " + part)
+                    dl.setFont(Theme.font(11))
+                    dl.setStyleSheet(f"color: {color}; background: transparent;")
+                    dl.setWordWrap(True)
+                    text.addWidget(dl)
+            else:
+                dl = QLabel(detail)
+                dl.setFont(Theme.font(11))
+                dl.setStyleSheet(f"color: {Theme.TEXT_SECONDARY}; background: transparent;")
+                dl.setWordWrap(True)
+                text.addWidget(dl)
+
+        layout.addLayout(text, 1)
+
+        # 右侧：类型徽标 + 半球可见性徽标
+        right = QVBoxLayout()
+        right.setSpacing(6)
+        right.setAlignment(Qt.AlignmentFlag.AlignTop)
+
+        badge = QLabel(self._event["type"])
+        badge.setFont(Theme.caption())
+        badge.setStyleSheet(f"""
+            background: {self._rgba(color, "22")}; color: {color};
+            border: 1px solid {self._rgba(color, "44")}; border-radius: 6px;
+            padding: 3px 10px;
+        """)
+        right.addWidget(badge, 0, Qt.AlignmentFlag.AlignRight)
+
+        if show_hemi:
+            hemi = get_hemisphere_label(self._event["title"])
+            hemi_color = (Theme.SUCCESS if hemi == get_visible_hemisphere(config.latitude)
+                          else Theme.WARNING)
+            hemi_label = QLabel(hemi)
+            hemi_label.setFont(Theme.tiny())
+            hemi_label.setStyleSheet(f"""
+                background: {self._rgba(hemi_color, "18")}; color: {hemi_color};
+                border: 1px solid {self._rgba(hemi_color, "30")}; border-radius: 6px;
+                padding: 2px 7px;
+            """)
+            right.addWidget(hemi_label, 0, Qt.AlignmentFlag.AlignRight)
+
+        layout.addLayout(right)
+
+    def mousePressEvent(self, event):
+        self.clicked.emit(self._event)
 
 
 class CalendarView(QWidget):
@@ -190,20 +319,64 @@ class CalendarView(QWidget):
         self.setObjectName("view")
 
         self._current_date = date.today()
-        self._display_year = self._current_date.year
-        self._display_month = self._current_date.month
         self._selected_day = date.today().day
         self._all_events = sky.get_all_events()
         self._moon = {}
+        self._view_mode = "year"         # day | month | year | upcoming
+        self._legend = None
+        self._legend_layout = None
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
 
         self._build_nav_bar(layout)
-        self._build_calendar_layout(layout)
-        self._build_event_panel(layout)
-        self._build_pro_section(layout)
+
+        # ── 左右双栏：左=日历网格+专业统计，右=天象日程面板（全高，不再被挤出屏幕） ──
+        body = QWidget()
+        body.setStyleSheet(f"background: {Theme.BG_PRIMARY};")
+        body_layout = QHBoxLayout(body)
+        body_layout.setContentsMargins(0, 0, 0, 0)
+        body_layout.setSpacing(0)
+
+        left = QWidget()
+        left.setStyleSheet(f"background: {Theme.BG_PRIMARY};")
+        left_layout = QVBoxLayout(left)
+        left_layout.setContentsMargins(0, 0, 0, 0)
+        left_layout.setSpacing(0)
+        self._build_calendar_layout(left_layout)
+        self._build_pro_section(left_layout)
+        body_layout.addWidget(left, 1)
+
+        self._build_event_panel(body_layout)
+
+        layout.addWidget(body, 1)
+
+        # 功能C：后台计算今明两年日/月食（重计算，绝不阻塞主线程）
+        self._eclipses_loading = True
+        self._load_eclipses_async()
+
+    def _load_eclipses_async(self):
+        from app.core.background_worker import run_in_background
+
+        def _compute():
+            y = date.today().year
+            sky.compute_eclipses(y)
+            sky.compute_eclipses(y + 1)
+            return True
+
+        def _on_done(_res):
+            try:
+                self._eclipses_loading = False
+                self._all_events = sky.get_all_events()
+                self._render_month()
+                self._render_event_list()
+                self._rebuild_legend()
+                self._refresh_pro_stats()
+            except Exception:
+                pass
+
+        run_in_background(_compute, on_finished=_on_done, on_error=lambda e: None)
 
     # ── 导航栏 ──
     def _build_nav_bar(self, parent):
@@ -224,7 +397,7 @@ class CalendarView(QWidget):
 
         self.month_label = QLabel()
         self.month_label.setFont(Theme.h1())
-        self.month_label.setStyleSheet(f"color: {Theme.TEXT_PRIMARY};")
+        self.month_label.setStyleSheet(f"color: {Theme.TEXT_PRIMARY}; background: transparent;")
         nav_layout.addWidget(self.month_label)
 
         self.next_btn = QPushButton("▶")
@@ -251,7 +424,7 @@ class CalendarView(QWidget):
 
         self.moon_indicator = QLabel()
         self.moon_indicator.setFont(Theme.body())
-        self.moon_indicator.setStyleSheet(f"color: {Theme.STAR_GOLD};")
+        self.moon_indicator.setStyleSheet(f"color: {Theme.STAR_GOLD}; background: transparent;")
         nav_layout.addWidget(self.moon_indicator)
 
         parent.addWidget(nav)
@@ -270,24 +443,33 @@ class CalendarView(QWidget):
 
     # ── 日历网格 ──
     def _build_calendar_layout(self, parent):
-        container = QWidget()
-        container.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        container.setStyleSheet(f"background: {Theme.BG_PRIMARY};")
+        container = QFrame()
+        container.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        container.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        container.setStyleSheet(f"background: {Theme.BG_SECONDARY};")
 
         vbox = QVBoxLayout(container)
-        vbox.setContentsMargins(28, 0, 28, 0)
+        # 左右边距收窄：7 列日历格 + 右侧 360px 事件面板在 1100px 最小窗口下
+        # 原 28/16 的边距会让网格所需宽度超出可用空间导致日期格被裁切。
+        vbox.setContentsMargins(14, 8, 10, 4)
         vbox.setSpacing(0)
 
         dh = DayHeader()
         vbox.addWidget(dh)
 
         self.grid_widget = QWidget()
+        self.grid_widget.setStyleSheet(f"background: transparent;")
         self.grid_layout = QGridLayout(self.grid_widget)
         self.grid_layout.setContentsMargins(0, 0, 0, 0)
-        self.grid_layout.setSpacing(1)
-        vbox.addWidget(self.grid_widget)
+        self.grid_layout.setHorizontalSpacing(6)
+        self.grid_layout.setVerticalSpacing(8)
+        for col in range(7):
+            self.grid_layout.setColumnStretch(col, 1)
+        for row in range(6):
+            self.grid_layout.setRowStretch(row, 1)
+        vbox.addWidget(self.grid_widget, 1)
 
-        parent.addWidget(container)
+        parent.addWidget(container, 1)
         self._render_month()
 
     def _render_month(self):
@@ -303,8 +485,9 @@ class CalendarView(QWidget):
         else:
             last_day = date(y, m + 1, 1) - timedelta(days=1)
 
+        # 周一为每周第一列
         start_weekday = first_day.weekday()
-        start_col = (start_weekday + 1) % 7
+        start_col = start_weekday  # 0=周一
 
         today = date.today()
         events_by_day = self._group_events_by_day(y, m)
@@ -315,7 +498,8 @@ class CalendarView(QWidget):
             for col in range(7):
                 if (row == 0 and col < start_col) or day > last_day.day:
                     placeholder = QWidget()
-                    placeholder.setFixedSize(CELL_SIZE, CELL_SIZE)
+                    placeholder.setMinimumSize(52, 62)
+                    placeholder.setStyleSheet(f"background: transparent;")
                     self.grid_layout.addWidget(placeholder, row, col)
                     continue
 
@@ -323,9 +507,9 @@ class CalendarView(QWidget):
                 d = date(y, m, day)
                 is_today = d == today
                 cell = CalendarCell(day, is_today, True)
-                cell.events = events_by_day.get(day, [])
+                cell.set_events(events_by_day.get(day, []))
                 cell.is_selected = (day == self._selected_day and
-                                    y == self._display_year and m == self._display_month)
+                                    y == self._current_date.year and m == self._current_date.month)
                 cell.clicked.connect(self._on_day_clicked)
                 self.grid_layout.addWidget(cell, row, col)
                 day += 1
@@ -341,8 +525,7 @@ class CalendarView(QWidget):
             try:
                 d = datetime.strptime(e["date"], "%Y-%m-%d")
                 if d.year == year and d.month == month:
-                    day = d.day
-                    grouped.setdefault(day, []).append(e)
+                    grouped.setdefault(d.day, []).append(e)
             except ValueError:
                 continue
         return grouped
@@ -350,143 +533,268 @@ class CalendarView(QWidget):
     # ── 事件列表面板 ──
     def _build_event_panel(self, parent):
         self.event_panel = QFrame()
-        self.event_panel.setStyleSheet(f"background: {Theme.BG_SECONDARY};")
+        self.event_panel.setObjectName("eventPanel")
+        self.event_panel.setStyleSheet(
+            f"QFrame#eventPanel {{ background: {Theme.BG_SECONDARY};"
+            f" border-left: 1px solid {Theme.DIVIDER}; }}"
+        )
+        self.event_panel.setMinimumWidth(360)
+        self.event_panel.setMaximumWidth(480)
         self.event_panel.setSizePolicy(QSizePolicy.Policy.Expanding,
                                        QSizePolicy.Policy.Expanding)
 
         panel_layout = QVBoxLayout(self.event_panel)
-        panel_layout.setContentsMargins(28, 4, 28, 12)
-        panel_layout.setSpacing(8)
+        panel_layout.setContentsMargins(18, 12, 18, 12)
+        panel_layout.setSpacing(10)
 
+        # 面板标题
+        panel_title = QLabel("📅 天象日程")
+        panel_title.setFont(Theme.font(15, bold=True))
+        panel_title.setStyleSheet(f"color: {Theme.TEXT_PRIMARY}; border: none; background: transparent;")
+        panel_layout.addWidget(panel_title)
+
+        # 今日观测（实时，仅构建一次）
+        self.event_panel.today_card = self._build_today_astro_card()
+        panel_layout.addWidget(self.event_panel.today_card)
+
+        # 视图切换分段控件
+        # 4 个选项单行排布时每个按钮仅约 73px，标题「未来30天」会被裁成「未来3…」，
+        # 改为两行两列。
+        self.segmented = SegmentedControl([
+            ("day", "选中日", "所选日期的天象详情"),
+            ("month", "本月", "本月全部天象一览"),
+            ("year", "本年", "今年所有天文大事件"),
+            ("upcoming", "未来30天", "近期可观测天象"),
+        ], columns=2)
+        self.segmented.currentChanged.connect(self._on_view_changed)
+        self.segmented.set_current("year")
+        panel_layout.addWidget(self.segmented)
+
+        # 类型图例
+        panel_layout.addWidget(self._build_legend())
+
+        # 滚动列表
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setStyleSheet(Theme.scroll_style())
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        # 覆盖 viewport 默认背景（否则系统白/灰底会透出）
+        scroll.viewport().setStyleSheet("background: transparent;")
 
         self.event_list = QWidget()
+        self.event_list.setStyleSheet("background: transparent;")
         self.event_list_layout = QVBoxLayout(self.event_list)
         self.event_list_layout.setContentsMargins(0, 0, 0, 0)
-        self.event_list_layout.setSpacing(6)
+        self.event_list_layout.setSpacing(8)
         self.event_list_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
         scroll.setWidget(self.event_list)
 
-        panel_layout.addWidget(scroll)
-        parent.addWidget(self.event_panel, 1)
+        panel_layout.addWidget(scroll, 1)
 
-    def _update_event_list(self):
+        parent.addWidget(self.event_panel)   # 关键：必须挂到父布局，否则面板不可见
+        self._render_event_list()
+
+    # ── 图例 ──
+    def _build_legend(self):
+        legend = QFrame()
+        legend.setStyleSheet("background: transparent;")
+        self._legend_layout = QHBoxLayout(legend)
+        self._legend_layout.setContentsMargins(0, 0, 0, 0)
+        self._legend_layout.setSpacing(14)
+        self._legend = legend
+        self._fill_legend()
+        return legend
+
+    def _fill_legend(self):
+        layout = self._legend_layout
+        while layout.count():
+            item = layout.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        types = []
+        for e in self._all_events:
+            if e["type"] not in types:
+                types.append(e["type"])
+        for t in types:
+            item = QWidget()
+            item.setStyleSheet("background: transparent;")
+            il = QHBoxLayout(item)
+            il.setContentsMargins(0, 0, 0, 0)
+            il.setSpacing(5)
+            dot = QLabel()
+            dot.setFixedSize(10, 10)
+            dot.setStyleSheet(f"background: {EVENT_TYPE_COLORS.get(t, Theme.ACCENT)}; border-radius: 5px;")
+            lbl = QLabel(t)
+            lbl.setFont(Theme.tiny())
+            lbl.setStyleSheet(f"color: {Theme.TEXT_MUTED}; background: transparent;")
+            il.addWidget(dot)
+            il.addWidget(lbl)
+            layout.addWidget(item)
+        layout.addStretch()
+
+    def _rebuild_legend(self):
+        if self._legend is not None:
+            self._fill_legend()
+
+    # ── 列表渲染（按视图模式） ──
+    def _render_event_list(self):
         while self.event_list_layout.count():
             item = self.event_list_layout.takeAt(0)
             if item.widget():
                 item.widget().deleteLater()
 
+        if self._view_mode == "day":
+            self._render_day_view()
+        elif self._view_mode == "month":
+            self._render_month_view()
+        elif self._view_mode == "year":
+            self._render_year_view()
+        else:
+            self._render_upcoming_view()
+
+    def _render_day_view(self):
         y, m = self._current_date.year, self._current_date.month
         try:
             sel_date = date(y, m, self._selected_day)
         except ValueError:
             sel_date = date.today()
 
-        sel_title = QLabel(f"📅 {sel_date.strftime('%m月%d日  %A')}")
-        sel_title.setFont(Theme.h3())
-        sel_title.setStyleSheet(f"color: {Theme.TEXT_PRIMARY}; padding: 4px 0;")
-        self.event_list_layout.addWidget(sel_title)
+        header = QLabel(
+            f"{sel_date.strftime('%Y年%m月%d日')}  {WEEKDAY_CN[sel_date.weekday()]}"
+        )
+        header.setFont(Theme.h2())
+        header.setStyleSheet(f"color: {Theme.TEXT_PRIMARY}; padding: 2px 0 6px; background: transparent;")
+        self.event_list_layout.addWidget(header)
 
         events = self._group_events_by_day(y, m).get(self._selected_day, [])
         if events:
             for e in events:
                 self.event_list_layout.addWidget(self._make_event_card(e, show_hemi=True))
         else:
-            empty = QFrame()
-            empty.setObjectName("card")
-            empty.setStyleSheet(Theme.card_style())
-            empty.setFixedHeight(60)
-            el = QHBoxLayout(empty)
-            lbl = QLabel("🌠 当天没有天文事件")
-            lbl.setFont(Theme.body())
-            lbl.setStyleSheet(f"color: {Theme.TEXT_MUTED};")
-            lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            el.addWidget(lbl)
-            self.event_list_layout.addWidget(empty)
-
-        self.event_list_layout.addSpacing(16)
-
-        self.event_list_layout.addWidget(self._make_today_section())
-
-        upcoming = sky.get_upcoming_events(30)
-        if upcoming:
-            upcoming_title = QLabel("📆 未来一个月内可观测事件")
-            upcoming_title.setFont(Theme.h3())
-            upcoming_title.setStyleSheet(
-                f"color: {Theme.TEXT_PRIMARY}; padding: 8px 0 4px;"
-            )
-            self.event_list_layout.addWidget(upcoming_title)
-
-            user_hemi = get_visible_hemisphere(config.latitude)
-            for e in upcoming:
-                card = self._make_event_card(e, show_hemi=True)
-                self.event_list_layout.addWidget(card)
-
+            self._add_empty_state("这一天没有收录的天文事件")
         self.event_list_layout.addStretch()
 
-    def _make_event_card(self, event, show_hemi=False):
-        card = QFrame()
-        card.setObjectName("card")
-        card.setStyleSheet(Theme.card_style())
-        card.setFixedHeight(60)
+    def _render_month_view(self):
+        y, m = self._current_date.year, self._current_date.month
+        header = QLabel(f"{y}年{m}月 · 全部天象")
+        header.setFont(Theme.h2())
+        header.setStyleSheet(f"color: {Theme.TEXT_PRIMARY}; padding: 2px 0 6px; background: transparent;")
+        self.event_list_layout.addWidget(header)
 
+        month_events = []
+        for e in self._all_events:
+            try:
+                d = datetime.strptime(e["date"], "%Y-%m-%d")
+                if d.year == y and d.month == m:
+                    month_events.append((d.day, e))
+            except ValueError:
+                continue
+        month_events.sort(key=lambda x: x[0])  # 不比较 dict，同日多事件不崩溃
+        if not month_events:
+            self._add_empty_state("本月暂无收录的天文事件")
+            return
+        for day, e in month_events:
+            self.event_list_layout.addWidget(self._make_event_card(e, show_hemi=True, day_tag=day))
+        self.event_list_layout.addStretch()
+
+    def _render_year_view(self):
+        y = self._current_date.year
+        header = QLabel(f"{y}年 · 全年天文大事件")
+        header.setFont(Theme.h2())
+        header.setStyleSheet(f"color: {Theme.TEXT_PRIMARY}; padding: 2px 0 6px; background: transparent;")
+        self.event_list_layout.addWidget(header)
+
+        year_events = []
+        for e in self._all_events:
+            try:
+                d = datetime.strptime(e["date"], "%Y-%m-%d")
+                if d.year == y:
+                    year_events.append((d.month, d.day, e))
+            except ValueError:
+                continue
+        year_events.sort(key=lambda x: (x[0], x[1]))  # 不比较 dict，同日多事件不崩溃
+        if not year_events:
+            self._add_empty_state(f"{y}年暂无收录的天文大事件")
+            return
+        cur_month = 0
+        for month, day, e in year_events:
+            if month != cur_month:
+                cur_month = month
+                self.event_list_layout.addWidget(self._make_month_group(f"{month}月"))
+            self.event_list_layout.addWidget(self._make_event_card(e, show_hemi=True, day_tag=day))
+        self.event_list_layout.addStretch()
+
+    def _make_month_group(self, text):
+        g = QWidget()
+        g.setStyleSheet("background: transparent;")
+        gl = QHBoxLayout(g)
+        gl.setContentsMargins(0, 8, 0, 2)
+        gl.setSpacing(8)
+        bar = QLabel()
+        bar.setFixedSize(4, 18)
+        bar.setStyleSheet(f"background: {Theme.ACCENT}; border-radius: 2px;")
+        lbl = QLabel(text)
+        lbl.setFont(Theme.font(13, bold=True))
+        lbl.setStyleSheet(f"color: {Theme.TEXT_PRIMARY}; background: transparent;")
+        gl.addWidget(bar)
+        gl.addWidget(lbl)
+        gl.addStretch()
+        return g
+
+    def _render_upcoming_view(self):
+        header = QLabel("未来 30 天可观测天象")
+        header.setFont(Theme.h2())
+        header.setStyleSheet(f"color: {Theme.TEXT_PRIMARY}; padding: 2px 0 6px; background: transparent;")
+        self.event_list_layout.addWidget(header)
+
+        upcoming = sky.get_upcoming_events(30)
+        if not upcoming:
+            self._add_empty_state("未来 30 天暂无可观测天象")
+            return
+        for e in upcoming:
+            self.event_list_layout.addWidget(self._make_event_card(e, show_hemi=True))
+        self.event_list_layout.addStretch()
+
+    def _add_empty_state(self, text):
+        empty = QFrame()
+        empty.setObjectName("card")
+        empty.setStyleSheet(Theme.card_style())
+        el = QVBoxLayout(empty)
+        el.setContentsMargins(16, 22, 16, 22)
+        icon = QLabel("🌠")
+        icon.setFont(Theme.font(22))
+        icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        icon.setStyleSheet("background: transparent;")
+        msg = QLabel(text)
+        msg.setFont(Theme.body())
+        msg.setStyleSheet(f"color: {Theme.TEXT_MUTED}; background: transparent;")
+        msg.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        el.addWidget(icon)
+        el.addWidget(msg)
+        self.event_list_layout.addWidget(empty)
+        self.event_list_layout.addStretch()
+
+    def _make_event_card(self, event, show_hemi=False, day_tag=None):
         color = EVENT_TYPE_COLORS.get(event["type"], Theme.ACCENT)
-
-        layout = QHBoxLayout(card)
-        layout.setContentsMargins(16, 8, 16, 8)
-        layout.setSpacing(12)
-
-        accent = QFrame()
-        accent.setFixedWidth(4)
-        accent.setStyleSheet(f"background: {color}; border-radius: 2px;")
-        layout.addWidget(accent)
-
-        text_layout = QVBoxLayout()
-        text_layout.setSpacing(1)
-
-        title = QLabel(event["title"])
-        title.setFont(Theme.font(13, bold=True))
-        title.setStyleSheet(f"color: {Theme.TEXT_PRIMARY};")
-        text_layout.addWidget(title)
-
-        meta_parts = [f"{event['date']}  ·  {event['type']}"]
-        if show_hemi:
-            hemi = get_hemisphere_label(event["title"])
-            hemi_symbol = "🌏" if hemi == "全球" else ("⬆️" if hemi == "北半球" else "⬇️")
-            meta_parts.append(f"{hemi_symbol} {hemi}")
-        meta = QLabel("  ·  ".join(meta_parts))
-        meta.setFont(Theme.caption())
-        meta.setStyleSheet(f"color: {Theme.TEXT_MUTED};")
-        text_layout.addWidget(meta)
-
-        layout.addLayout(text_layout, 1)
-
-        badge = QLabel(event["type"])
-        badge.setFont(Theme.caption())
-        badge.setStyleSheet(f"""
-            background: {color}22; color: {color};
-            border: 1px solid {color}44; border-radius: 4px;
-            padding: 2px 8px;
-        """)
-        layout.addWidget(badge)
-
-        if show_hemi:
-            hemi_color = Theme.SUCCESS if hemi == get_visible_hemisphere(config.latitude) else Theme.WARNING
-            hemi_label = QLabel(hemi)
-            hemi_label.setFont(Theme.caption())
-            hemi_label.setStyleSheet(f"""
-                background: {hemi_color}18; color: {hemi_color};
-                border: 1px solid {hemi_color}30; border-radius: 4px;
-                padding: 2px 6px; font-size: 10px;
-            """)
-            layout.addWidget(hemi_label)
-
+        card = EventCard(event, color, show_hemi=show_hemi, day_tag=day_tag)
+        card.clicked.connect(self._on_event_card_clicked)
         return card
 
-    def _make_today_section(self):
+    def _on_event_card_clicked(self, event):
+        try:
+            d = datetime.strptime(event["date"], "%Y-%m-%d")
+            self._current_date = date(d.year, d.month, 1)
+            self._selected_day = d.day
+            self._render_month()
+            if self._view_mode != "day":
+                self.segmented.set_current("day")
+                self._view_mode = "day"
+            self._render_event_list()
+        except ValueError:
+            pass
+
+    # ── 今日观测卡片（实时） ──
+    def _build_today_astro_card(self):
         section = QFrame()
         section.setObjectName("card")
         section.setStyleSheet(Theme.card_style())
@@ -495,18 +803,21 @@ class CalendarView(QWidget):
         layout.setSpacing(6)
 
         today = date.today()
-        title = QLabel(f"🔭 今日观测 · {config.city_name}")
+        title = QLabel(f"🔭 今日观测 · {config.city_name} · {today.strftime('%m/%d')}")
         title.setFont(Theme.font(13, bold=True))
-        title.setStyleSheet(f"color: {Theme.ACCENT};")
+        title.setStyleSheet(f"color: {Theme.ACCENT}; background: transparent;")
+        # 不换行时该标题会把卡片最小宽度顶到 357px，超过事件面板 360-36 的可用宽度，
+        # 导致窗口按最小尺寸显示时右侧文字被裁切。
+        title.setWordWrap(True)
         layout.addWidget(title)
 
         # ── 今日天象（便宜，主线程直接计算） ──
         try:
             today_events = [e for e in self._all_events if e["date"] == today.strftime("%Y-%m-%d")]
             for e in today_events:
-                lbl = QLabel(f"🌠 {e['title']} ({e['type']})")
+                lbl = QLabel(f"🌠 {e['title']}（{e['type']}）")
                 lbl.setFont(Theme.font(11))
-                lbl.setStyleSheet(f"color: {Theme.TEXT_SECONDARY};")
+                lbl.setStyleSheet(f"color: {Theme.TEXT_SECONDARY}; background: transparent;")
                 lbl.setWordWrap(True)
                 layout.addWidget(lbl)
         except Exception:
@@ -515,7 +826,7 @@ class CalendarView(QWidget):
         # ── 行星 / 月相（重计算，后台加载，保持 loading 占位） ──
         self._today_astro_lbl = QLabel("🔭 正在计算行星与月相...")
         self._today_astro_lbl.setFont(Theme.font(11))
-        self._today_astro_lbl.setStyleSheet(f"color: {Theme.TEXT_MUTED};")
+        self._today_astro_lbl.setStyleSheet(f"color: {Theme.TEXT_MUTED}; background: transparent;")
         self._today_astro_lbl.setWordWrap(True)
         layout.addWidget(self._today_astro_lbl)
 
@@ -525,7 +836,7 @@ class CalendarView(QWidget):
         # ── 卫星当前位置 / 推荐观星地（联网 + 重计算，后台加载） ──
         sat_lbl = QLabel("🛸 正在获取卫星与观星地信息...")
         sat_lbl.setFont(Theme.font(11))
-        sat_lbl.setStyleSheet(f"color: {Theme.TEXT_MUTED};")
+        sat_lbl.setStyleSheet(f"color: {Theme.TEXT_MUTED}; background: transparent;")
         sat_lbl.setWordWrap(True)
         layout.addWidget(sat_lbl)
 
@@ -564,10 +875,10 @@ class CalendarView(QWidget):
                 sat_lines, site_lines = res
                 if sat_lines or site_lines:
                     sat_lbl.setText("\n".join(sat_lines + site_lines))
-                    sat_lbl.setStyleSheet(f"color: {Theme.TEXT_SECONDARY};")
+                    sat_lbl.setStyleSheet(f"color: {Theme.TEXT_SECONDARY}; background: transparent;")
                 else:
                     sat_lbl.setText("今日无特别天象 / 卫星数据不可用")
-                    sat_lbl.setStyleSheet(f"color: {Theme.TEXT_MUTED};")
+                    sat_lbl.setStyleSheet(f"color: {Theme.TEXT_MUTED}; background: transparent;")
             except Exception:
                 pass
 
@@ -601,44 +912,62 @@ class CalendarView(QWidget):
                     lines.append(f"{icon} {name} · 月光干扰小，适合深空观测")
                 if lines:
                     self._today_astro_lbl.setText("\n".join(lines))
-                    self._today_astro_lbl.setStyleSheet(f"color: {Theme.TEXT_SECONDARY};")
+                    self._today_astro_lbl.setStyleSheet(f"color: {Theme.TEXT_SECONDARY}; background: transparent;")
                 self._update_header()
             except Exception:
                 pass
 
         run_in_background(_fetch, on_finished=_on_done, on_error=lambda e: None)
 
-    # ── 专业模式 ──
+    # ── 专业模式统计 ──
     def _build_pro_section(self, parent):
         self.pro_section = QFrame()
+        self.pro_section.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.pro_section.setStyleSheet(
+            f"background: {Theme.BG_CARD}; border-radius: {Theme.CORNER_RADIUS_MD}px;"
+        )
         pro_layout = QVBoxLayout(self.pro_section)
         pro_layout.setContentsMargins(28, 8, 28, 8)
 
         pro_header = QLabel("🔬 专业模式 · 事件统计数据")
         pro_header.setFont(Theme.h3())
-        pro_header.setStyleSheet(f"color: {Theme.STAR_GOLD};")
+        pro_header.setStyleSheet(f"color: {Theme.STAR_GOLD}; background: transparent;")
         pro_layout.addWidget(pro_header)
 
-        type_counts = {}
-        for e in self._all_events:
-            t = e["type"]
-            type_counts[t] = type_counts.get(t, 0) + 1
-        stats = "  ".join(f"{t}: {c}" for t, c in type_counts.items())
-        stats += f"  |  总计: {len(self._all_events)} 个"
-        self.pro_info = QLabel(stats)
+        self.pro_info = QLabel()
         self.pro_info.setFont(Theme.body())
-        self.pro_info.setStyleSheet(f"color: {Theme.TEXT_MUTED};")
+        self.pro_info.setStyleSheet(f"color: {Theme.TEXT_MUTED}; background: transparent;")
         self.pro_info.setWordWrap(True)
         pro_layout.addWidget(self.pro_info)
+        self._refresh_pro_stats()
 
         parent.addWidget(self.pro_section)
         self.pro_section.setVisible(config.is_pro)
 
+    def _refresh_pro_stats(self):
+        try:
+            type_counts = {}
+            for e in self._all_events:
+                t = e["type"]
+                type_counts[t] = type_counts.get(t, 0) + 1
+            stats = "  ".join(f"{t}: {c}" for t, c in type_counts.items())
+            stats += f"  |  总计: {len(self._all_events)} 个"
+            self.pro_info.setText(stats)
+        except Exception:
+            pass
+
     # ── 交互 ──
+    def _on_view_changed(self, key):
+        self._view_mode = key
+        self._render_event_list()
+
     def _on_day_clicked(self, day):
         self._selected_day = day
         self._render_month()
-        self._update_event_list()
+        if self._view_mode != "day":
+            self.segmented.set_current("day")
+            self._view_mode = "day"
+        self._render_event_list()
 
     def _prev_month(self):
         y, m = self._current_date.year, self._current_date.month
@@ -648,7 +977,7 @@ class CalendarView(QWidget):
             self._current_date = date(y, m - 1, 1)
         self._selected_day = 1
         self._render_month()
-        self._update_event_list()
+        self._render_event_list()
 
     def _next_month(self):
         y, m = self._current_date.year, self._current_date.month
@@ -658,13 +987,13 @@ class CalendarView(QWidget):
             self._current_date = date(y, m + 1, 1)
         self._selected_day = 1
         self._render_month()
-        self._update_event_list()
+        self._render_event_list()
 
     def _go_today(self):
         self._current_date = date.today()
         self._selected_day = date.today().day
         self._render_month()
-        self._update_event_list()
+        self._render_event_list()
 
     def _update_header(self):
         self.month_label.setText(
@@ -680,7 +1009,7 @@ class CalendarView(QWidget):
     # ── 生命周期 ──
     def on_show(self):
         self._refresh_astro_async()
-        self._update_event_list()
+        self._render_event_list()
 
     def on_mode_changed(self, mode):
         self.pro_section.setVisible(mode == "professional")

@@ -1,9 +1,11 @@
+import traceback
 from datetime import datetime
 
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel,
                                QFrame, QPushButton, QButtonGroup, QSizePolicy,
                                QCheckBox, QSpinBox)
 from PySide6.QtCore import Qt, QTimer, QPointF
+from app.core.shutdown import safe_single_shot
 
 from app.theme import Theme
 from app.config import config
@@ -41,7 +43,7 @@ class SkyView(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
 
-        self._build_guide_panel(layout)
+        self._build_guide_panel()
         self._build_header(layout)
         self._build_camera_panel(layout)
         self._build_chart(layout)
@@ -49,9 +51,8 @@ class SkyView(QWidget):
 
         self._update_timer = self._start_timer()
 
-    def _build_guide_panel(self, parent):
+    def _build_guide_panel(self):
         self._guide_panel = None
-        self._guide_parent = parent
         from app.core.background_worker import run_in_background
         run_in_background(get_tonight_guide, on_finished=self._on_guide_loaded,
                           on_error=lambda e: None)
@@ -64,7 +65,10 @@ class SkyView(QWidget):
                 self._guide_panel.goto_signal.connect(self._on_guide_goto)
                 self._guide_card.content_layout().addWidget(self._guide_panel)
                 self._guide_card.setVisible(not config.is_pro)
-                self._guide_parent.layout().insertWidget(0, self._guide_card)
+                # 集成到左侧可折叠侧边栏（而非 SkyView 顶部）
+                sp = self._sidebar_panel
+                if sp is not None:
+                    sp.insertWidget(0, self._guide_card)
         except Exception:
             pass
 
@@ -96,9 +100,10 @@ class SkyView(QWidget):
         top_row.addWidget(self.subtitle)
         top_row.addStretch()
 
-        self.pro_badge = StatusPill(
-            "🔬 专业模式 · 双击刷新 · RA/Dec 网格 · DSO", Theme.ACCENT
-        )
+        # 徽标文字过长会把 SkyView 最小宽度顶到 892px，超过最小窗口(1100)减侧栏后的
+        # 可用宽度，导致顶栏在最小尺寸下被挤压/裁切。详情改用 tooltip 承载。
+        self.pro_badge = StatusPill("🔬 专业模式", Theme.ACCENT)
+        self.pro_badge.setToolTip("双击刷新 · RA/Dec 网格 · DSO 深空天体")
         self.pro_badge.setVisible(config.is_pro)
         top_row.addWidget(self.pro_badge)
 
@@ -210,16 +215,19 @@ class SkyView(QWidget):
         fl1 = QLabel("亮≤"); fl1.setFont(Theme.tiny()); fl1.setStyleSheet(f"color:{Theme.TEXT_MUTED};")
         fr.addWidget(fl1)
         self.dso_mag_spin = QSpinBox()
-        self.dso_mag_spin.setRange(1, 20); self.dso_mag_spin.setValue(10); self.dso_mag_spin.setFixedWidth(38)
+        self.dso_mag_spin.setRange(1, 99); self.dso_mag_spin.setValue(config.pro_settings.get("dso_max_mag", 99)); self.dso_mag_spin.setFixedWidth(38)
         self.dso_mag_spin.setStyleSheet(f"QSpinBox{{background:{Theme.BG_CARD};color:{Theme.TEXT_PRIMARY};border:1px solid {Theme.DIVIDER};border-radius:4px;padding:0px 2px;font-size:8px;}}")
         fr.addWidget(self.dso_mag_spin)
         fl2 = QLabel("高≥"); fl2.setFont(Theme.tiny()); fl2.setStyleSheet(f"color:{Theme.TEXT_MUTED};")
         fr.addWidget(fl2)
         self.dso_alt_spin = QSpinBox()
-        self.dso_alt_spin.setRange(0, 90); self.dso_alt_spin.setValue(30); self.dso_alt_spin.setSuffix("°")
+        self.dso_alt_spin.setRange(0, 90); self.dso_alt_spin.setValue(config.pro_settings.get("dso_min_alt", 30)); self.dso_alt_spin.setSuffix("°")
         self.dso_alt_spin.setFixedWidth(40)
         self.dso_alt_spin.setStyleSheet(f"QSpinBox{{background:{Theme.BG_CARD};color:{Theme.TEXT_PRIMARY};border:1px solid {Theme.DIVIDER};border-radius:4px;padding:0px 2px;font-size:8px;}}")
         fr.addWidget(self.dso_alt_spin)
+        # 筛选条件同时驱动星图渲染（不只是侧边栏列表）
+        self.dso_mag_spin.valueChanged.connect(self._on_dso_filter_changed)
+        self.dso_alt_spin.valueChanged.connect(self._on_dso_filter_changed)
         filter_btn = QPushButton("刷新")
         filter_btn.setFixedHeight(18)
         filter_btn.setStyleSheet(f"QPushButton{{background:{Theme.ACCENT};color:white;border:none;border-radius:3px;padding:0px 5px;font-size:8px;font-weight:bold;}}QPushButton:hover{{background:{Theme.ACCENT_DEEP};}}")
@@ -306,10 +314,10 @@ class SkyView(QWidget):
         self.atmos_card.content_layout().addLayout(atmos_layout)
         sp.addWidget(self.atmos_card)
 
-        self._atmos_timer = QTimer()
+        self._atmos_timer = QTimer(self)
         self._atmos_timer.timeout.connect(self._refresh_atmosphere)
         self._atmos_timer.start(300000)
-        QTimer.singleShot(2000, self._refresh_atmosphere)
+        safe_single_shot(2000, self._refresh_atmosphere)
 
     def _refresh_atmosphere(self):
         from app.core.background_worker import run_in_background
@@ -323,27 +331,41 @@ class SkyView(QWidget):
 
     def _on_atmos_done(self, data):
         try:
-            if not data or "error" in data:
+            if not data or (isinstance(data, dict) and "error" in data):
                 self.atmos_seeing_label.setText("获取失败")
                 return
-            cur = data.get("current")
-            if not cur:
+            cur = data.get("current") if isinstance(data, dict) else None
+            if not isinstance(cur, dict):
+                self.atmos_seeing_label.setText("--")
                 return
-            self.atmos_seeing_label.setText(f'{cur["seeing"]}"')
+            self.atmos_seeing_label.setText(f'{cur.get("seeing", "--")}"')
             color = cur.get("rating_color", "warning")
             color_map = {"success": Theme.SUCCESS, "warning": Theme.WARNING, "danger": Theme.DANGER}
             c = color_map.get(color, Theme.WARNING)
             self.atmos_rating_label.setStyleSheet(f"color: {c}; font-weight: bold; font-size: 11px;")
-            self.atmos_rating_label.setText(f'{cur["rating_icon"]} {cur["rating_label"]}')
+            self.atmos_rating_label.setText(
+                f'{cur.get("rating_icon", "")} {cur.get("rating_label", "--")}'.strip()
+            )
             self.atmos_detail.setText(
-                f'🌡️ {cur["temp"]}°C  💧 {cur["humidity"]}%  💨 {cur["wind_speed"]}m/s  ☁️ {cur["cloud_pct"]}%'
+                f'🌡️ {cur.get("temp", "--")}°C  💧 {cur.get("humidity", "--")}%  '
+                f'💨 {cur.get("wind_speed", "--")}m/s  ☁️ {cur.get("cloud_pct", "--")}%'
             )
             hourly = data.get("hourly", [])
-            self.atmos_chart.set_data(hourly)
+            self.atmos_chart.set_data(hourly if isinstance(hourly, list) else [])
             advice_lines = cur.get("advice", [])
-            self.atmos_advice.setText("\n".join(advice_lines) if advice_lines else "")
+            self.atmos_advice.setText(
+                "\n".join(str(a) for a in advice_lines) if isinstance(advice_lines, list) else ""
+            )
+        except RuntimeError:
+            # 控件的 C++ 对象已析构（视图切换 / 关闭窗口时回调才到达）：
+            # 兜底分支若再去 setText 会二次抛错，这里必须直接放弃。
+            return
         except Exception:
-            self.atmos_seeing_label.setText("--")
+            traceback.print_exc()
+            try:
+                self.atmos_seeing_label.setText("--")
+            except RuntimeError:
+                pass
 
     def _force_refresh_aircraft(self):
         self.ac_label.setText("正在刷新航班数据...")
@@ -407,7 +429,7 @@ class SkyView(QWidget):
         用 QTimer.singleShot 延迟到当前事件处理完成后再做布局替换，
         避免在 initializeGL 执行中途删除/替换自身控件引发不稳定。
         """
-        QTimer.singleShot(0, self._do_fallback_to_2d)
+        safe_single_shot(0, self._do_fallback_to_2d)
 
     def _do_fallback_to_2d(self):
         from app.widgets.gl_hybrid_chart import GLHybridChart
@@ -416,6 +438,11 @@ class SkyView(QWidget):
             return
         old = self.star_chart
         layout = self._chart_layout
+        # 先记下原始位置：直接 addWidget 会把新星图追加到布局末尾，
+        # 若布局里还有信息栏等兄弟控件，回退后星图会跑到它们下面（布局错位）。
+        idx = layout.indexOf(old)
+        if idx < 0:
+            idx = 0
         layout.removeWidget(old)
 
         from app.widgets.star_chart import StarChart
@@ -423,11 +450,11 @@ class SkyView(QWidget):
 
         # 同步数据，避免回退后星空空白要等 refresh
         for attr in ("_stars", "_planets", "_sun", "_moon",
-                     "_satellites", "_aircraft", "_dsos", "_const_lines"):
+                     "_satellites", "_aircraft", "_dsos", "_minor", "_const_lines"):
             setattr(new, attr, getattr(old, attr, []))
 
         # 同步显示开关（set_show 接口两者都有）
-        for k in ("stars", "planets", "sun_moon", "satellites", "aircraft",
+        for k in ("stars", "planets", "sun_moon", "satellites", "aircraft", "minor",
                   "dso", "dso_nebula", "dso_cluster", "dso_galaxy",
                   "constellations"):
             new.set_show(k, getattr(old, f"_show_{k}", True))
@@ -437,8 +464,16 @@ class SkyView(QWidget):
         new._device_config = old._device_config
         new.set_camera_fov(old._camera_fov)
 
-        layout.addWidget(new, 1)
+        layout.insertWidget(idx, new, 1)
         self.star_chart = new
+
+        # 监控模块持有的是旧控件的弱引用，替换后必须重新登记，
+        # 否则 HUD 的 FPS / 天体计数会一直显示 0。
+        try:
+            from app.api.system_monitor import set_star_chart_ref
+            set_star_chart_ref(new)
+        except Exception:
+            pass
 
         old.deleteLater()
         new.refresh()  # 重新拉取最新数据
@@ -453,7 +488,8 @@ class SkyView(QWidget):
 
         toggles = [
             ("stars", "⭐恒星"), ("planets", "🪐行星"), ("sun_moon", "☀️日月"),
-            ("satellites", "🛰卫星"), ("aircraft", "✈航空器"), ("constellations", "📐星座线"),
+            ("satellites", "🛰卫星"), ("aircraft", "✈航空器"), ("minor", "☄小行星/彗星"),
+            ("constellations", "📐星座线"),
         ]
         dso_toggles = [
             ("dso_nebula", "🌀星云"), ("dso_cluster", "⭐星团"), ("dso_galaxy", "🌌星系"),
@@ -470,7 +506,7 @@ class SkyView(QWidget):
                 }}
                 QCheckBox::indicator {{
                     width: 12px; height: 12px; border-radius: 3px;
-                    border: 1px solid {Theme.ACCENT}66;
+                    border: 1px solid rgba(107,142,255,0.40);
                     background: {Theme.BG_CARD};
                 }}
                 QCheckBox::indicator:checked {{
@@ -493,7 +529,7 @@ class SkyView(QWidget):
         parent.addWidget(bar)
 
     def _start_timer(self):
-        timer = QTimer()
+        timer = QTimer(self)
         timer.timeout.connect(self._refresh_info)
         timer.start(3000)
         return timer
@@ -555,6 +591,12 @@ class SkyView(QWidget):
                 except Exception:
                     pass
 
+        # 刷新 UI（始终执行，不在 _fetch_iss_pass 回调内）
+        if hasattr(self, "sat_info"):
+            self.sat_info.setText(self._cached_sat_lines)
+        if hasattr(self, "sat_pass_info"):
+            self.sat_pass_info.setText(self._cached_iss_pass)
+
     def _fetch_iss_pass(self):
         from app.core.background_worker import run_in_background
 
@@ -577,11 +619,6 @@ class SkyView(QWidget):
 
         run_in_background(_compute, on_finished=_on_done, on_error=lambda e: None)
 
-        if hasattr(self, "sat_info"):
-            self.sat_info.setText(self._cached_sat_lines)
-        if hasattr(self, "sat_pass_info"):
-            self.sat_pass_info.setText(self._cached_iss_pass)
-
     def on_show(self):
         self.star_chart.refresh()
         self._refresh_info()
@@ -596,11 +633,31 @@ class SkyView(QWidget):
             cb.setVisible(is_pro)
         if hasattr(self, '_guide_card') and self._guide_card:
             self._guide_card.setVisible(not is_pro)
-        if hasattr(self, '_atmos_card'):
-            self._atmos_card.setVisible(is_pro)
+        if hasattr(self, 'sat_card'):
+            self.sat_card.setVisible(is_pro)
+        if hasattr(self, 'dso_card'):
+            self.dso_card.setVisible(is_pro)
+        if hasattr(self, 'ac_card'):
+            self.ac_card.setVisible(is_pro)
+        if hasattr(self, 'atmos_card'):
+            self.atmos_card.setVisible(is_pro)
         if not is_pro:
             self.star_chart.set_camera_fov(None)
         self.star_chart.update()
+
+    def _on_dso_filter_changed(self, value):
+        # 把筛选条件写入配置，并立即让星图重绘。
+        # 有效上限 = min(设备星等上限, dso_max_mag)；dso_max_mag 默认为 99（不额外限制，由设备驱动）。
+        sender = self.sender()
+        if sender is self.dso_mag_spin:
+            config.pro_settings["dso_max_mag"] = value
+        elif sender is self.dso_alt_spin:
+            config.pro_settings["dso_min_alt"] = value
+        if hasattr(self, "star_chart") and self.star_chart is not None:
+            try:
+                self.star_chart.update()
+            except Exception:
+                pass
 
     def _refresh_dso_list(self):
         from app.core.background_worker import run_in_background
@@ -612,6 +669,13 @@ class SkyView(QWidget):
         def _compute():
             return filter_dso_for_night(mag_limit=mag_lim, min_alt=alt_min, user_bortle=user_bortle)
 
+        def _fnum(v, default=0.0):
+            try:
+                f = float(v)
+            except (TypeError, ValueError):
+                return default
+            return f if f == f else default
+
         def _on_done(targets):
             try:
                 if not targets:
@@ -619,14 +683,32 @@ class SkyView(QWidget):
                     return
                 lines = [f"🎯 找到 {len(targets)} 个最佳目标 (亮度≤{mag_lim}, 高度≥{alt_min}°):"]
                 for t in targets[:20]:
-                    vis_icon = "✅" if t["visible"] else "⚠️"
-                    d = f"{t['dist_ly']/1000:.0f}k" if t["dist_ly"] > 10000 else f"{t['dist_ly']:.0f}"
-                    lines.append(f"  {vis_icon} {t['id']:6s} {t['name']:8s} Mag{t['mag']:.1f} Alt{t['altitude']:.0f}° {d}ly {t['type']}")
+                    if not isinstance(t, dict):
+                        continue
+                    vis_icon = "✅" if t.get("visible") else "⚠️"
+                    dl = _fnum(t.get("dist_ly"), 0.0)
+                    # 距离未知时不能拼出 "未知ly" 这种病句，单位要连同数值一起给出
+                    if dl > 10000:
+                        d = f"{dl / 1000:.0f}kly"
+                    elif dl > 0:
+                        d = f"{dl:.0f}ly"
+                    else:
+                        d = "距离未知"
+                    lines.append(
+                        f"  {vis_icon} {str(t.get('id', '')):6s} {str(t.get('name', '')):8s} "
+                        f"Mag{_fnum(t.get('mag'), 99):.1f} Alt{_fnum(t.get('altitude')):.0f}° "
+                        f"{d} {t.get('type', '')}"
+                    )
                 if len(targets) > 20:
                     lines.append(f"  ...及 {len(targets)-20} 个更多目标")
                 self.dso_list_label.setText("\n".join(lines))
+            except RuntimeError:
+                return
             except Exception as e:
-                self.dso_list_label.setText(f"获取失败: {e}")
+                try:
+                    self.dso_list_label.setText(f"获取失败: {e}")
+                except RuntimeError:
+                    pass
 
         run_in_background(_compute, on_finished=_on_done, on_error=lambda e: None)
 

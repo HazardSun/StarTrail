@@ -3,6 +3,8 @@ from datetime import datetime
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel,
                                QFrame, QScrollArea, QSizePolicy)
 from PySide6.QtCore import Qt, QTimer
+from PySide6.QtGui import QFontMetrics
+from app.core.shutdown import safe_single_shot
 
 from app.theme import Theme
 from app.config import config
@@ -10,18 +12,36 @@ from app.widgets.glass_card import GlassCard
 from app.widgets.ui_kit import MetricBar
 from app.widgets.gauge import StargazingIndexGauge
 from app.api.weather_api import (get_weather, get_forecast, calc_stargazing_index,
-                                 check_precipitation, wind_direction)
+                                 check_precipitation, wind_direction, get_air_pollution)
 from app.api.astronomy_api import sky
 from app.api.location_api import get_full_address
 
 SCORE_RULES = [
-    ("云量", "≤30% 不扣 → 30-50% 扣≤10 → 50-75% 扣≤30 → >75% 扣≤40", "非线性扣分，云量影响逐步加重"),
+    ("云量", "≤30% 不扣 → 30-60% 扣≤25 → 60-90% 扣≤55 → ≥90% 扣≤70（且强制不建议观星）", "云量是决定性因素，权重最高，阴天过重直接判不可观星"),
     ("能见度", "≥10km 不扣 → 5-10km 扣 5 → 1-5km 扣 15 → <1km 扣 30", "大气通透度直接影响"),
     ("湿度", "≤80% 不扣 → >80% 扣 10", "湿度过高镜片易起雾"),
     ("月相", "新月 不扣 → 满月 扣 15", "月光越亮暗星越难见"),
     ("风速", "≤10m/s 不扣 → 10-15m/s 扣 5 → >15m/s 扣 15", "大风影响稳定性和舒适度"),
     ("光污染", "暗空区 不扣 → 乡村 扣 5 → 郊区 扣 15 → 城市 扣 25", "可在设置中修改观测环境"),
+    # 新增 4 项因子（与 weather_api.calc_stargazing_index 的 breakpoints 因子名严格一致）
+    ("太阳高度", "< -18° 不扣（天文夜全黑）→ -18~-12° 扣10（航海暮光）→ -12~-6° 扣25（暮光）→ ≥ -6° 扣45（且强制不建议观星）", "天空是否全黑比云量更基础，未全黑直接终止观测"),
+    ("降水", "实况有雨/雪 扣45 → 降水概率≥60% 扣30 → ≥30% 扣15 → 否则不扣", "降水直接终止观测"),
+    ("露点差", "气温-露点 >4℃ 不扣 → 2-4℃ 扣5 → <2℃ 扣10", "差值过小镜头易结露，设备失效"),
+    ("大气透明度", "PM2.5 ≤35 不扣 → 35-75 扣5 → 75-150 扣12 → >150 扣20", "雾霾气溶胶降低通透度，星点发灰"),
 ]
+
+# 扣分明细卡片统一遍历的因子列表（与算法 breakpoints 因子名完全一致）。
+# 集中定义可消除 _build_score_breakdown / _update_breakdown 两处硬编码不同步的隐患（本 bug 根因）。
+BREAKDOWN_FACTORS = [
+    "云量", "能见度", "湿度", "月相", "风速", "光污染",
+    "太阳高度", "降水", "露点差", "大气透明度",
+]
+
+# 各因子最大可能扣分，用于将 MetricBar 按比例归一化到 0-100，避免溢出。
+BREAKDOWN_MAX = {
+    "云量": 70, "能见度": 30, "湿度": 10, "月相": 15, "风速": 15,
+    "光污染": 25, "太阳高度": 45, "降水": 45, "露点差": 10, "大气透明度": 20,
+}
 
 
 class ForecastView(QWidget):
@@ -97,6 +117,19 @@ class ForecastView(QWidget):
 
         card.content_layout().addLayout(gauge_row)
 
+        # ── 评级文字 + 建议行（核心原因说明）──
+        self.rating_label = QLabel("")
+        self.rating_label.setFont(Theme.font(15, bold=True))
+        self.rating_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.rating_label.setStyleSheet(f"color: {Theme.TEXT_PRIMARY}; background: transparent;")
+        card.content_layout().addWidget(self.rating_label)
+
+        self.advice_label = QLabel("")
+        self.advice_label.setFont(Theme.body())
+        self.advice_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.advice_label.setStyleSheet(f"color: {Theme.TEXT_SECONDARY}; background: transparent;")
+        card.content_layout().addWidget(self.advice_label)
+
         # 底部进度条参考
         self.score_bar = MetricBar(0, Theme.TEXT_MUTED, height=6)
         self.score_bar.setFixedHeight(6)
@@ -137,13 +170,13 @@ class ForecastView(QWidget):
 
             title = QLabel(f"{icon} {label}")
             title.setFont(Theme.caption())
-            title.setStyleSheet(f"color: {Theme.TEXT_MUTED};")
+            title.setStyleSheet(f"color: {Theme.TEXT_MUTED}; background: transparent;")
             title.setAlignment(Qt.AlignmentFlag.AlignCenter)
             fl.addWidget(title)
 
             val = QLabel("--")
             val.setFont(Theme.font(12, bold=True))
-            val.setStyleSheet(f"color: {Theme.TEXT_SECONDARY};")
+            val.setStyleSheet(f"color: {Theme.TEXT_SECONDARY}; background: transparent;")
             val.setAlignment(Qt.AlignmentFlag.AlignCenter)
             fl.addWidget(val)
 
@@ -171,35 +204,36 @@ class ForecastView(QWidget):
         sun_icon = QLabel("☀️")
         sun_icon.setFont(Theme.font(24))
         sun_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        sun_icon.setStyleSheet("background: transparent;")
         sun_layout.addWidget(sun_icon)
 
         sun_title = QLabel("太阳")
         sun_title.setFont(Theme.font(12, bold=True))
-        sun_title.setStyleSheet(f"color: {Theme.TEXT_PRIMARY};")
+        sun_title.setStyleSheet(f"color: {Theme.TEXT_PRIMARY}; background: transparent;")
         sun_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         sun_layout.addWidget(sun_title)
 
         self.sunrise_label = QLabel("--:--")
         self.sunrise_label.setFont(Theme.body())
-        self.sunrise_label.setStyleSheet(f"color: {Theme.STAR_GOLD};")
+        self.sunrise_label.setStyleSheet(f"color: {Theme.STAR_GOLD}; background: transparent;")
         self.sunrise_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         sun_layout.addWidget(self.sunrise_label)
 
         self.sunrise_title = QLabel("日出")
         self.sunrise_title.setFont(Theme.caption())
-        self.sunrise_title.setStyleSheet(f"color: {Theme.TEXT_MUTED};")
+        self.sunrise_title.setStyleSheet(f"color: {Theme.TEXT_MUTED}; background: transparent;")
         self.sunrise_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         sun_layout.addWidget(self.sunrise_title)
 
         self.sunset_label = QLabel("--:--")
         self.sunset_label.setFont(Theme.body())
-        self.sunset_label.setStyleSheet(f"color: {Theme.ACCENT};")
+        self.sunset_label.setStyleSheet(f"color: {Theme.ACCENT}; background: transparent;")
         self.sunset_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         sun_layout.addWidget(self.sunset_label)
 
         self.sunset_title = QLabel("日落")
         self.sunset_title.setFont(Theme.caption())
-        self.sunset_title.setStyleSheet(f"color: {Theme.TEXT_MUTED};")
+        self.sunset_title.setStyleSheet(f"color: {Theme.TEXT_MUTED}; background: transparent;")
         self.sunset_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         sun_layout.addWidget(self.sunset_title)
 
@@ -216,35 +250,36 @@ class ForecastView(QWidget):
         moon_icon = QLabel("🌙")
         moon_icon.setFont(Theme.font(24))
         moon_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        moon_icon.setStyleSheet("background: transparent;")
         moon_layout.addWidget(moon_icon)
 
         moon_title = QLabel("月亮")
         moon_title.setFont(Theme.font(12, bold=True))
-        moon_title.setStyleSheet(f"color: {Theme.TEXT_PRIMARY};")
+        moon_title.setStyleSheet(f"color: {Theme.TEXT_PRIMARY}; background: transparent;")
         moon_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         moon_layout.addWidget(moon_title)
 
         self.moonrise_label = QLabel("--:--")
         self.moonrise_label.setFont(Theme.body())
-        self.moonrise_label.setStyleSheet(f"color: {Theme.STAR_GOLD};")
+        self.moonrise_label.setStyleSheet(f"color: {Theme.STAR_GOLD}; background: transparent;")
         self.moonrise_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         moon_layout.addWidget(self.moonrise_label)
 
         self.moonrise_title = QLabel("月出")
         self.moonrise_title.setFont(Theme.caption())
-        self.moonrise_title.setStyleSheet(f"color: {Theme.TEXT_MUTED};")
+        self.moonrise_title.setStyleSheet(f"color: {Theme.TEXT_MUTED}; background: transparent;")
         self.moonrise_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         moon_layout.addWidget(self.moonrise_title)
 
         self.moonset_label = QLabel("--:--")
         self.moonset_label.setFont(Theme.body())
-        self.moonset_label.setStyleSheet(f"color: {Theme.ACCENT};")
+        self.moonset_label.setStyleSheet(f"color: {Theme.ACCENT}; background: transparent;")
         self.moonset_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         moon_layout.addWidget(self.moonset_label)
 
         self.moonset_title = QLabel("月落")
         self.moonset_title.setFont(Theme.caption())
-        self.moonset_title.setStyleSheet(f"color: {Theme.TEXT_MUTED};")
+        self.moonset_title.setStyleSheet(f"color: {Theme.TEXT_MUTED}; background: transparent;")
         self.moonset_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         moon_layout.addWidget(self.moonset_title)
 
@@ -258,20 +293,25 @@ class ForecastView(QWidget):
         card.set_title("📉 今日扣分明细")
 
         self._breakdown_widgets = {}
-        for factor in ["云量", "能见度", "湿度", "月相", "风速", "光污染"]:
+        # 使用统一因子列表遍历，新增 4 项与算法自动同步，不再硬编码 6 项。
+        for factor in BREAKDOWN_FACTORS:
             row = QHBoxLayout()
             row.setSpacing(8)
 
             name = QLabel(factor)
             name.setFont(Theme.font(12, bold=True))
-            name.setStyleSheet(f"color: {Theme.TEXT_SECONDARY};")
-            name.setFixedWidth(56)
+            name.setStyleSheet(f"color: {Theme.TEXT_SECONDARY}; background: transparent;")
+            # 因子名最长 5 字（"大气透明度"），56px 会被截断 → 放宽到 80px 容纳。
+            name.setFixedWidth(80)
             row.addWidget(name)
 
             val = QLabel("--")
             val.setFont(Theme.body())
-            val.setStyleSheet(f"color: {Theme.TEXT_MUTED};")
-            val.setFixedWidth(90)
+            val.setStyleSheet(f"color: {Theme.TEXT_MUTED}; background: transparent;")
+            # 值文本最长实测 "10-15m/s"=136px（YaHei 13），放宽到 150px 容纳；
+            # 同时启用省略号，万一字体回退导致更宽也不会撑破布局。
+            val.setFixedWidth(150)
+            val.setWordWrap(False)
             row.addWidget(val)
 
             bar = MetricBar(0, Theme.ACCENT, height=8)
@@ -279,7 +319,7 @@ class ForecastView(QWidget):
 
             deduct = QLabel("-0")
             deduct.setFont(Theme.font(12, bold=True))
-            deduct.setStyleSheet(f"color: {Theme.SUCCESS};")
+            deduct.setStyleSheet(f"color: {Theme.SUCCESS}; background: transparent;")
             deduct.setFixedWidth(40)
             deduct.setAlignment(Qt.AlignmentFlag.AlignRight)
             row.addWidget(deduct)
@@ -293,35 +333,58 @@ class ForecastView(QWidget):
         self.main_layout.addWidget(card)
 
     def _update_breakdown(self, breakpoints):
-        for factor in ["云量", "能见度", "湿度", "月相", "风速", "光污染"]:
+        # 使用统一因子列表遍历，新增 4 项自动同步。
+        for factor in BREAKDOWN_FACTORS:
             w = self._breakdown_widgets.get(factor)
             if not w:
                 continue
 
-            found = [b for b in breakpoints if b[0] == factor]
+            try:
+                found = [b for b in breakpoints
+                         if isinstance(b, (list, tuple)) and len(b) >= 3 and b[0] == factor]
+            except TypeError:
+                found = []
             if found:
-                _, raw, pts_str = found[0]
-                pts = int(pts_str)
-                w["val"].setText(str(raw))
+                _, raw, pts_str = found[0][:3]
+                # 防御性：封顶项第 3 元素可能是文案（如 "不建议"）或直接是 int，
+                # 统一走 float() 转换，避免 .lstrip / int() 在非字符串上抛异常炸掉整个 UI。
+                try:
+                    pts = int(float(pts_str))
+                except (TypeError, ValueError):
+                    pts = 0
+                # QLabel 无 setTextElideMode，手动用字体度量在固定宽度内省略，
+                # 防止极端字体下值文本超出列宽撑破布局。
+                val_w = w["val"]
+                fm = QFontMetrics(val_w.font())
+                elided = fm.elidedText(str(raw), Qt.TextElideMode.ElideRight,
+                                       max(val_w.width(), 150))
+                val_w.setText(elided)
                 w["deduct"].setText(f"-{pts}")
                 if pts == 0:
-                    w["deduct"].setStyleSheet(f"color: {Theme.SUCCESS}; font-size: 12px; font-weight: bold;")
+                    w["deduct"].setStyleSheet(f"color: {Theme.SUCCESS}; font-size: 12px; font-weight: bold; background: transparent;")
                     w["bar"].setValue(0)
                     w["bar"].setColor(Theme.SUCCESS)
                 elif pts <= 10:
-                    w["deduct"].setStyleSheet(f"color: {Theme.WARNING}; font-size: 12px; font-weight: bold;")
-                    w["bar"].setValue(int(pts / 40.0 * 100))
+                    w["deduct"].setStyleSheet(f"color: {Theme.WARNING}; font-size: 12px; font-weight: bold; background: transparent;")
+                    w["bar"].setValue(self._bar_value(factor, pts))
                     w["bar"].setColor(Theme.WARNING)
                 else:
-                    w["deduct"].setStyleSheet(f"color: {Theme.DANGER}; font-size: 12px; font-weight: bold;")
-                    w["bar"].setValue(int(pts / 40.0 * 100))
+                    w["deduct"].setStyleSheet(f"color: {Theme.DANGER}; font-size: 12px; font-weight: bold; background: transparent;")
+                    w["bar"].setValue(self._bar_value(factor, pts))
                     w["bar"].setColor(Theme.DANGER)
             else:
                 w["val"].setText("--")
                 w["deduct"].setText("-0")
-                w["deduct"].setStyleSheet(f"color: {Theme.SUCCESS}; font-size: 12px; font-weight: bold;")
+                # 补回漏掉的 background: transparent;（避免继承 Qt 调色板 Base 色显示黑框）。
+                w["deduct"].setStyleSheet(f"color: {Theme.SUCCESS}; font-size: 12px; font-weight: bold; background: transparent;")
                 w["bar"].setValue(0)
                 w["bar"].setColor(Theme.SUCCESS)
+
+    @staticmethod
+    def _bar_value(factor, pts):
+        """按各因子最大可能扣分归一化到 0-100，并夹紧避免 overflow。"""
+        max_pts = BREAKDOWN_MAX.get(factor, 45)
+        return max(0, min(100, int(pts / max_pts * 100)))
 
     def _build_conditions(self):
         card = GlassCard()
@@ -330,13 +393,14 @@ class ForecastView(QWidget):
         self._weather_icon = QLabel()
         self._weather_icon.setFont(Theme.font(32))
         self._weather_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._weather_icon.setStyleSheet("background: transparent;")
         card.content_layout().addWidget(self._weather_icon)
 
         self.condition_labels = {}
         for label in ["天气状况", "温度", "体感温度", "气压", "湿度", "云量", "能见度", "风向", "风速"]:
             val_label = QLabel("--")
             val_label.setFont(Theme.body())
-            val_label.setStyleSheet(f"color: {Theme.TEXT_SECONDARY};")
+            val_label.setStyleSheet(f"color: {Theme.TEXT_SECONDARY}; background: transparent;")
             card.add_row(label, val_label)
             self.condition_labels[label] = val_label
 
@@ -351,15 +415,16 @@ class ForecastView(QWidget):
         self.moon_icon = QLabel("--")
         self.moon_icon.setFont(Theme.font(36))
         self.moon_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.moon_icon.setStyleSheet("background: transparent;")
         moon_card.content_layout().addWidget(self.moon_icon)
         self.moon_name = QLabel("--")
         self.moon_name.setFont(Theme.h2())
-        self.moon_name.setStyleSheet(f"color: {Theme.TEXT_PRIMARY};")
+        self.moon_name.setStyleSheet(f"color: {Theme.TEXT_PRIMARY}; background: transparent;")
         self.moon_name.setAlignment(Qt.AlignmentFlag.AlignCenter)
         moon_card.content_layout().addWidget(self.moon_name)
         self.moon_illum = QLabel("--")
         self.moon_illum.setFont(Theme.body())
-        self.moon_illum.setStyleSheet(f"color: {Theme.TEXT_SECONDARY};")
+        self.moon_illum.setStyleSheet(f"color: {Theme.TEXT_SECONDARY}; background: transparent;")
         self.moon_illum.setAlignment(Qt.AlignmentFlag.AlignCenter)
         moon_card.content_layout().addWidget(self.moon_illum)
         row.addWidget(moon_card)
@@ -398,10 +463,10 @@ class ForecastView(QWidget):
 
     def on_show(self):
         self.location_detail.setText(f"📍 {config.city_name}")
-        QTimer.singleShot(0, self._refresh_data)
+        safe_single_shot(0, self._refresh_data)
         if not hasattr(self, '_address_done'):
             self._address_done = True
-            QTimer.singleShot(200, self._try_address)
+            safe_single_shot(200, self._try_address)
 
     def _try_address(self):
         from app.core.background_worker import run_in_background
@@ -423,9 +488,9 @@ class ForecastView(QWidget):
     def _refresh_data(self):
         self._fetch_moon_phase_async()
         self._update_astronomy()
-        QTimer.singleShot(0, self._update_weather)
+        safe_single_shot(0, self._update_weather)
         if config.is_pro:
-            QTimer.singleShot(100, self._update_pro_data)
+            safe_single_shot(100, self._update_pro_data)
 
     def _fetch_moon_phase_async(self):
         """月相计算较重（含 Skyfield），移至后台执行，避免主线程同步阻塞。"""
@@ -446,44 +511,59 @@ class ForecastView(QWidget):
         now = datetime.now().timestamp()
         if self._weather_cache and (now - self._weather_cache_time) < 120:
             weather = self._weather_cache
-            self._apply_weather(weather)
+            self._apply_weather(weather, aqi=getattr(self, "_aqi_cache", None))
             self._apply_forecast(getattr(self, "_forecast_cache", None))
             return
 
         from app.core.background_worker import run_in_background
 
         def _fetch():
-            return get_weather(), get_forecast()
+            # AQI 随天气一并后台获取，避免主线程同步网络调用冻结 UI（P0）
+            return get_weather(), get_forecast(), get_air_pollution()
 
         def _on_done(result):
             try:
-                weather, forecast = result
+                weather, forecast, aqi = result
                 if isinstance(weather, dict) and "error" not in weather:
                     self._weather_cache = weather
                     self._weather_cache_time = datetime.now().timestamp()
                 if isinstance(forecast, dict) and "error" not in forecast:
                     self._forecast_cache = forecast
-                self._apply_weather(weather)
+                if isinstance(aqi, dict) and "error" not in aqi:
+                    self._aqi_cache = aqi
+                self._apply_weather(weather, aqi=aqi)
                 self._apply_forecast(forecast)
             except Exception:
                 pass
 
         run_in_background(_fetch, on_finished=_on_done, on_error=lambda e: None)
 
-    def _apply_weather(self, weather):
+    def _apply_weather(self, weather, aqi=None):
 
         moon_phase = getattr(self, '_cached_moon_phase', {}) or sky.get_moon_phase()
 
         if isinstance(weather, dict) and "error" not in weather:
-            main = weather.get("main", {})
-            clouds = weather.get("clouds", {}).get("all", "--")
-            vis = weather.get("visibility", 0)
-            wind = weather.get("wind", {})
+            # OpenWeatherMap 在部分站点会把 clouds / main / wind 显式返回 null；
+            # 此时 dict.get(key, {}) 拿到的是 None 而非默认 {}，紧接着的
+            # .get("all", 0) 会抛 AttributeError，让整个预报页停在"加载中"。
+            def _obj(key):
+                v = weather.get(key)
+                return v if isinstance(v, dict) else {}
 
-            w_list = weather.get("weather", [{}])
-            w_desc = w_list[0].get("description", "--") if w_list else "--"
-            w_icon_code = w_list[0].get("icon", "01d") if w_list else "01d"
-            w_main = w_list[0].get("main", "") if w_list else ""
+            main = _obj("main")
+            clouds = _obj("clouds").get("all", 0)
+            if isinstance(clouds, bool) or not isinstance(clouds, (int, float)):
+                clouds = 0
+            vis = weather.get("visibility", 0)
+            if isinstance(vis, bool) or not isinstance(vis, (int, float)):
+                vis = 0
+            wind = _obj("wind")
+
+            w_list = weather.get("weather")
+            w0 = w_list[0] if (isinstance(w_list, list) and w_list and isinstance(w_list[0], dict)) else {}
+            w_desc = w0.get("description") or "--"
+            w_icon_code = w0.get("icon") or "01d"
+            w_main = w0.get("main") or ""
 
             icon_map = {
                 "Thunderstorm": "⛈", "Drizzle": "🌦", "Rain": "🌧",
@@ -492,7 +572,7 @@ class ForecastView(QWidget):
                 "Clear": "☀️" if "d" in w_icon_code else "🌙",
                 "Clouds": "⛅" if "d" in w_icon_code else "☁️",
             }
-            if "Clouds" in w_main and clouds and clouds > 80:
+            if "Clouds" in w_main and isinstance(clouds, (int, float)) and clouds > 80:
                 w_emoji = "☁️"
             else:
                 w_emoji = icon_map.get(w_main, "🌤")
@@ -523,10 +603,35 @@ class ForecastView(QWidget):
             gust_str = f"  (阵风 {wind_gust} m/s)" if wind_gust else ""
             self.condition_labels["风速"].setText(f"{wind_speed} m/s{gust_str}")
 
-            score, desc, color, bp = calc_stargazing_index(weather, moon_phase)
+            # 计算太阳/月亮高度角与大气透明度，补全观星指数的新维度
+            dt = datetime.now()
+            sun_alt = (sky.get_sun_position(dt) or {}).get("altitude")
+            moon_alt = (sky.get_moon_position(dt) or {}).get("altitude")
+            if aqi is None:
+                aqi = get_air_pollution()
+            pm25 = aqi.get("pm2_5") if (isinstance(aqi, dict) and "error" not in aqi) else None
+            score, desc, color, bp = calc_stargazing_index(
+                weather, moon_phase, sun_altitude=sun_alt,
+                moon_altitude=moon_alt, aqi_pm25=pm25)
             self.gauge.setValue(score)
             self.score_bar.setValue(score)
             self.score_bar.setColor(color)
+            self.rating_label.setText(desc)
+            self.rating_label.setStyleSheet(f"color: {color}; background: transparent; font-size: 15px; font-weight: bold;")
+            # 从扣分明细生成一句话原因
+            # 安全过滤：封顶项扣分文本为 "不建议" 等非数字，不能 int()
+            main_deducts = []
+            for f, _, p in bp:
+                ptxt = str(p).lstrip("-")
+                if ptxt.isdigit():
+                    pv = int(p)
+                    if pv > 0:
+                        main_deducts.append((f, pv))
+            if main_deducts:
+                reasons = ", ".join(f"{f} -{p}" for f, p in sorted(main_deducts, key=lambda x: -x[1])[:3])
+                self.advice_label.setText(f"主要扣分项：{reasons}")
+            else:
+                self.advice_label.setText("各项条件均优秀，今晚是绝佳观测夜！")
             self._update_breakdown(bp)
         else:
             if weather is None:
@@ -547,6 +652,9 @@ class ForecastView(QWidget):
             self.gauge.setValue(0)
             self.score_bar.setValue(0)
             self.score_bar.setColor(Theme.TEXT_MUTED)
+            self.rating_label.setText(msg.split("\n")[0])
+            self.rating_label.setStyleSheet(f"color: {Theme.DANGER}; background: transparent; font-size: 15px; font-weight: bold;")
+            self.advice_label.setText("")
             self._update_breakdown([])
 
     def _apply_forecast(self, forecast):
@@ -567,7 +675,7 @@ class ForecastView(QWidget):
                 text = "☀️ 无降水"
                 color = Theme.SUCCESS
             self._precip_labels[label].setText(text)
-            self._precip_labels[label].setStyleSheet(f"color: {color}; font-size: 12px; font-weight: bold;")
+            self._precip_labels[label].setStyleSheet(f"color: {color}; font-size: 12px; font-weight: bold; background: transparent;")
 
     def _update_moon_widgets(self):
         moon = getattr(self, '_cached_moon_phase', {})
@@ -606,12 +714,12 @@ class ForecastView(QWidget):
                             f"星等: {p.get('magnitude', 0):.1f}"
                         )
                         p_label.setFont(Theme.body())
-                        p_label.setStyleSheet(f"color: {p.get('color', Theme.TEXT_SECONDARY)};")
+                        p_label.setStyleSheet(f"color: {p.get('color', Theme.TEXT_SECONDARY)}; background: transparent;")
                         self.planet_list_layout.addWidget(p_label)
                 else:
                     no_p = QLabel("今晚没有可见行星")
                     no_p.setFont(Theme.body())
-                    no_p.setStyleSheet(f"color: {Theme.TEXT_MUTED};")
+                    no_p.setStyleSheet(f"color: {Theme.TEXT_MUTED}; background: transparent;")
                     self.planet_list_layout.addWidget(no_p)
             except Exception:
                 pass

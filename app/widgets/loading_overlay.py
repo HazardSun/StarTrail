@@ -17,7 +17,7 @@ class LoadingOverlay(QWidget):
         if parent:
             self.setGeometry(parent.rect())
 
-        self._timer = QTimer()
+        self._timer = QTimer(self)
         self._timer.timeout.connect(self._rotate)
         self._timer.setSingleShot(False)
 

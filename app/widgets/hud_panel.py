@@ -8,6 +8,7 @@ from app.api.system_monitor import (
     get_fps, get_object_counts, get_network_stats,
 )
 from app.api.npu_enhancer import get_stats as get_npu_stats
+from app.core.background_worker import run_in_background
 
 _HUD_CSS = """
     QLabel {{
@@ -41,7 +42,12 @@ class HudPanel(QWidget):
 
         layout.addStretch()
 
-        self._timer = QTimer()
+        # 状态必须在定时器启动之前初始化，否则首次 _refresh 可能读到未定义属性
+        # GPU 信息由后台线程异步拉取（见 _refresh 节流逻辑），避免主线程阻塞
+        self._gpu_info = None
+        self._gpu_tick = 0
+
+        self._timer = QTimer(self)
         self._timer.timeout.connect(self._refresh)
         self._timer.start(1000)
 
@@ -53,10 +59,16 @@ class HudPanel(QWidget):
     def _refresh(self):
         cpu = get_cpu_percent()
         mem_used, mem_total, mem_pct = get_memory_info()
-        gpu = get_gpu_info()
+        gpu = self._gpu_info
         fps = get_fps()
         objs = get_object_counts()
         net = get_network_stats()
+
+        # 节流：每 5 次刷新（约 5s）在后台线程拉取一次 GPU 信息，
+        # 避免主线程同步 spawn nvidia-smi 子进程（最长阻塞 3s）冻结 UI。
+        self._gpu_tick += 1
+        if self._gpu_tick % 5 == 0:
+            run_in_background(get_gpu_info, on_finished=self._on_gpu_info)
 
         lines = []
 
@@ -68,9 +80,7 @@ class HudPanel(QWidget):
 
         if gpu:
             gpu_color = Theme.SUCCESS if gpu["util"] < 50 else (Theme.WARNING if gpu["util"] < 80 else Theme.DANGER)
-            gpu_name = gpu["name"].split()[:1]
-            gpu_label = "GPU"  # shorten
-            lines.append((f"GPU".ljust(10) + f"{gpu['util']:5d}%", gpu_color))
+            lines.append(("GPU".ljust(10) + f"{gpu['util']:5d}%", gpu_color))
         else:
             lines.append(("GPU".ljust(10) + "N/A", Theme.TEXT_MUTED))
 
@@ -80,22 +90,26 @@ class HudPanel(QWidget):
         obj_str = f"{objs.get('stars',0)}S {objs.get('planets',0)}P {objs.get('satellites',0)}Sat {objs.get('dsos',0)}D"
         lines.append(("OBJECTS".ljust(10) + obj_str, Theme.TEXT_SECONDARY))
 
-        if net:
-            lat = net["avg_latency"]
+        # avg_latency 为 -1 表示样本全部失败（没有任何成功调用），
+        # 此时不能按数值着色，否则会显示成绿色的 "-1ms"。
+        lat = net.get("avg_latency", -1) if net else -1
+        if net and lat >= 0:
             lat_color = Theme.SUCCESS if lat < 200 else (Theme.WARNING if lat < 500 else Theme.DANGER)
-            lines.append((f"LATENCY".ljust(10) + f"{lat:5.0f}ms", lat_color))
+            lines.append(("LATENCY".ljust(10) + f"{lat:5.0f}ms", lat_color))
+        elif net:
+            lines.append(("LATENCY".ljust(10) + "  timeout", Theme.DANGER))
         else:
             lines.append(("LATENCY".ljust(10) + "---", Theme.TEXT_MUTED))
 
         net_status = "OK" if (net and net["failed"] == 0) else ("FAIL" if net and net["failed"] > 0 else "---")
         net_color = Theme.SUCCESS if net_status == "OK" else (Theme.DANGER if net_status == "FAIL" else Theme.TEXT_MUTED)
-        lines.append((f"NET".ljust(10) + f"{net_status:>5}", net_color))
+        lines.append(("NET".ljust(10) + f"{net_status:>5}", net_color))
 
         npu_stats = get_npu_stats()
         npu_str = f"{npu_stats.device.value}" if npu_stats.device.value != "N/A" else "N/A"
         npu_lat = f"{npu_stats.latency_ms:.0f}ms" if npu_stats.frames_processed > 0 else "--"
         npu_color = Theme.SUCCESS if npu_stats.running and npu_stats.latency_ms < 50 else Theme.TEXT_SECONDARY
-        lines.append((f"NPU".ljust(10) + f"{npu_str:>5} {npu_lat}", npu_color))
+        lines.append(("NPU".ljust(10) + f"{npu_str:>5} {npu_lat}", npu_color))
 
         # Last line — timestamp
         from datetime import datetime
@@ -107,6 +121,10 @@ class HudPanel(QWidget):
                 hex_color = color if isinstance(color, str) else "#E8EAF0"
                 self._lines[i].setText(f"$ {text}")
                 self._lines[i].setStyleSheet(_HUD_CSS.format(color=hex_color, size=9))
+
+    def _on_gpu_info(self, info):
+        # 后台线程取回的 GPU 信息，下次刷新时用于显示（主线程回调）
+        self._gpu_info = info
 
     def showEvent(self, event):
         super().showEvent(event)

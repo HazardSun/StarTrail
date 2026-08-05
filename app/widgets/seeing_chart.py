@@ -38,7 +38,7 @@ class SeeingChart(QWidget):
         chart_h = h - margin_t - margin_b
         n = len(self._data)
 
-        seeing_vals = [d["seeing"] for d in self._data]
+        seeing_vals = [d.get("seeing", 0) for d in self._data]
         y_min = max(0, min(seeing_vals) - 0.3)
         y_max = max(seeing_vals) + 0.3
         y_range = max(y_max - y_min, 0.5)
@@ -93,7 +93,7 @@ class SeeingChart(QWidget):
             x = margin_l + chart_w * i / (n - 1) if n > 1 else margin_l + chart_w / 2
             painter.setPen(QPen(QColor(Theme.TEXT_MUTED)))
             fm = painter.fontMetrics()
-            label = d["hour"]
+            label = d.get("hour", "")
             tw = fm.horizontalAdvance(label)
             painter.drawText(int(x - tw / 2), int(h - 4), label)
 

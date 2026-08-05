@@ -145,7 +145,7 @@ class CameraPanel(QFrame):
                 padding: 2px 10px; font-size: 10px;
             }}
             QPushButton:checked {{
-                background: {Theme.DANGER}30; color: {Theme.DANGER};
+                background: {Theme.rgba(Theme.DANGER, 0.19)}; color: {Theme.DANGER};
                 border: 1px solid {Theme.DANGER};
             }}
             QPushButton:hover {{ border: 1px solid {Theme.ACCENT}; }}

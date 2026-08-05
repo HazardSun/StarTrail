@@ -3,7 +3,8 @@ import traceback
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QPushButton,
                                QStackedWidget, QLabel, QFrame, QSizePolicy,
                                QButtonGroup, QScrollArea)
-from PySide6.QtCore import Qt, Signal, QTimer, QSize
+from PySide6.QtCore import Qt, Signal, QTimer, QSize, QThreadPool
+from app.core.shutdown import safe_single_shot
 from PySide6.QtGui import QCursor, QPainter, QColor, QPen
 
 from app.theme import Theme
@@ -186,6 +187,7 @@ class MainWindow(QWidget):
 
         self._views = {}
         self._current_key = "sky"
+        self._shutting_down = False
 
         self._setup_ui()
         self.loading = LoadingOverlay(self.content, "星迹加载中...")
@@ -196,14 +198,15 @@ class MainWindow(QWidget):
         from datetime import datetime
         run_in_background(lambda: (SkyCalculator().get_bright_stars_altaz(datetime.now(), 5.5), None))
 
-        QTimer.singleShot(50, self._lazy_init)
+        safe_single_shot(50, self._lazy_init)
 
     def _lazy_init(self):
+        self.loading.show("星迹加载中...")
         self._on_mode_changed(config.mode)
         sky = self._views.get("sky")
         if sky and hasattr(sky, "on_show"):
             sky.on_show()
-        QTimer.singleShot(600, self.loading.hide)
+        safe_single_shot(600, self.loading.hide)
 
     def _get_or_create_view(self, key):
         if key in self._views:
@@ -262,19 +265,19 @@ class MainWindow(QWidget):
         """)
 
         sidebar_layout = QVBoxLayout(self.sidebar)
-        sidebar_layout.setContentsMargins(12, 24, 12, 20)
+        sidebar_layout.setContentsMargins(12, 14, 12, 16)
         sidebar_layout.setSpacing(2)
 
         logo = QLabel("✨ 星迹")
         logo.setFont(Theme.font(18, bold=True))
-        logo.setStyleSheet(f"color: {Theme.TEXT_PRIMARY}; padding: 0 10px 16px;")
+        logo.setStyleSheet(f"color: {Theme.TEXT_PRIMARY}; padding: 0 10px 8px;")
         sidebar_layout.addWidget(logo)
 
         self.mode_toggle = ModeToggle()
         self.mode_toggle.mode_changed.connect(self._on_mode_changed)
         sidebar_layout.addWidget(self.mode_toggle)
 
-        sidebar_layout.addSpacing(8)
+        sidebar_layout.addSpacing(6)
 
         self.nav_buttons = {}
         for key, icon, text in NAV_ITEMS:
@@ -286,7 +289,7 @@ class MainWindow(QWidget):
         # ── Section divider: nav vs tracking panels ──
         section_div = QFrame()
         section_div.setFixedHeight(1)
-        section_div.setStyleSheet(f"background: {Theme.DIVIDER}; margin: 8px 8px 0;")
+        section_div.setStyleSheet(f"background: {Theme.DIVIDER}; margin: 6px 8px 0;")
         sidebar_layout.addWidget(section_div)
 
         # ── Scrollable tracking panel (single scroll for all cards) ──
@@ -306,7 +309,7 @@ class MainWindow(QWidget):
 
         sidebar_layout.addWidget(self._sidebar_scroll, 1)
 
-        version = QLabel("v1.1.0")
+        version = QLabel("v1.2.0")
         version.setFont(Theme.caption())
         version.setStyleSheet(f"color: {Theme.TEXT_MUTED}; padding: 8px;")
         version.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -368,11 +371,11 @@ class MainWindow(QWidget):
         for k, btn in self.nav_buttons.items():
             btn.setChecked(k == key)
 
+        is_cached = key in self._views
         view = self._get_or_create_view(key)
         if view is None:
             return
 
-        is_cached = key in self._views
         self.stacked.setCurrentWidget(view)
         if is_cached:
             try:
@@ -382,7 +385,7 @@ class MainWindow(QWidget):
                 pass
         else:
             self.loading.show("加载中...")
-            QTimer.singleShot(0, lambda v=view: self._finish_switch(v))
+            safe_single_shot(0, lambda v=view: self._finish_switch(v))
 
     def _finish_switch(self, view):
         try:
@@ -392,9 +395,34 @@ class MainWindow(QWidget):
             traceback.print_exc()
         self.loading.hide()
 
+    def closeEvent(self, event):
+        # 标记进入退出流程，所有延迟/后台回调可据此跳过对已销毁控件的操作
+        self._shutting_down = True
+        from app.core.shutdown import set_shutting_down
+        set_shutting_down(True)
+        # 持久化最新配置（侧栏宽度、专业设置等可能仅在退出时未落盘的部分）
+        try:
+            config.save()
+        except Exception:
+            pass
+        # 停止所有定时器（含非本窗口子对象的全局定时器），避免退出期向已销毁的 C++ 对象 emit 信号导致崩溃
+        from PySide6.QtWidgets import QApplication
+        app = QApplication.instance()
+        for t in (app.findChildren(QTimer) if app else self.findChildren(QTimer)):
+            try:
+                t.stop()
+            except Exception:
+                pass
+        # 等待后台任务完成（最多 3s），避免线程池回调已 deleteLater 的对象
+        from app.core.background_worker import cancel_all
+        if not cancel_all():
+            # 仍有任务未退出（罕见，多为网络/IO 挂起），关闭时不阻塞用户
+            print("[closeEvent] 后台任务超时未结束，强制关闭窗口", flush=True)
+        event.accept()
+
     def _on_mode_changed(self, mode):
         is_pro = mode == "professional"
-        self._sidebar_scroll.setVisible(is_pro)
+        self._sidebar_scroll.setVisible(True)  # 两种模式都显示：新手显示观星指南，专业显示追踪卡片
         if hasattr(self, 'mode_toggle'):
             self.mode_toggle._update_display()
         if hasattr(self, '_hud'):

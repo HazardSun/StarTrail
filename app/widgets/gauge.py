@@ -25,6 +25,7 @@ class StargazingIndexGauge(QFrame):
         self._size = size
         self._stroke = stroke_width
         self.setFixedSize(size, size)
+        self.setStyleSheet("background: transparent;")  # 防止继承 Palette 黑底形成黑方块
 
     def setValue(self, v: int):
         self._value = max(0, min(100, int(v)))

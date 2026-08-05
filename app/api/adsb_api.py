@@ -240,6 +240,9 @@ def _lookup_aircraft(callsign):
     if result[0]:
         return result
     prefix2 = raw[:2]
+    exact = CALLSIGN_AIRLINE.get(prefix2)
+    if exact and exact[0]:
+        return exact
     for k, v in CALLSIGN_AIRLINE.items():
         if k.startswith(prefix2):
             return v
@@ -292,11 +295,11 @@ def fetch_aircraft(dt: Optional[datetime] = None):
     try:
         data = cached_get(OPENSKY_URL, params=params, timeout=10, ttl=30)
         if isinstance(data, dict) and "error" not in data:
-            states = data.get("states", [])
+            states = data.get("states") or []
             ox, oy, oz = _geodetic_to_ecef(lat, lon, 0)
 
             for s in states:
-                icao = s[0]
+                icao = s[0] or ""
                 callsign = (s[1] or "").strip()
                 country = s[2] or ""
                 plon = s[5]
@@ -366,7 +369,7 @@ def _predict_trajectory(ac, ox, oy, oz, obs_lat, obs_lon):
     alt_m = ac["altitude_m"]
     heading = ac["heading"]
     velocity_ms = ac["velocity_kmh"] / 3.6
-    if velocity_ms < 5 or not heading:
+    if velocity_ms < 5 or heading is None:
         return []
     heading_rad = math.radians(heading)
     trajectory = []
@@ -398,19 +401,19 @@ def fetch_aircraft_registrations(aircraft_list):
                         reg = entry.get("r", "") or entry.get("reg", "")
                         if not icao or not reg:
                             continue
-                    atype = entry.get("t", "")
-                    aname = entry.get("tn", "")
-                    serial = entry.get("cn", "")
-                    year = entry.get("yr", "")
-                    op = entry.get("op", "")
-                    AIRCRAFT_REG_CACHE[icao] = {
-                        "registration": reg,
-                        "aircraft_type": atype,
-                        "aircraft_model": aname,
-                        "serial": serial,
-                        "year": year,
-                        "operator": op,
-                    }
+                        atype = entry.get("t", "")
+                        aname = entry.get("tn", "")
+                        serial = entry.get("cn", "")
+                        year = entry.get("yr", "")
+                        op = entry.get("op", "")
+                        AIRCRAFT_REG_CACHE[icao] = {
+                            "registration": reg,
+                            "aircraft_type": atype,
+                            "aircraft_model": aname,
+                            "serial": serial,
+                            "year": year,
+                            "operator": op,
+                        }
         except Exception:
             pass
     with _CACHE_LOCK:
@@ -437,8 +440,12 @@ def fetch_aircraft_registrations(aircraft_list):
 def check_aircraft_proximity(aircraft_list, target_alt, target_az, max_sep_deg=3.0):
     warnings = []
     for ac in aircraft_list:
-        sep = math.sqrt((ac["altitude"] - target_alt) ** 2 +
-                        (ac["azimuth"] - target_az) ** 2)
+        # 天球角距离（alt/az 当作球坐标），正确处理 0/360° 环绕
+        a1 = math.radians(ac["altitude"]); az1 = math.radians(ac["azimuth"])
+        a2 = math.radians(target_alt); az2 = math.radians(target_az)
+        cos_sep = (math.sin(a1) * math.sin(a2)
+                   + math.cos(a1) * math.cos(a2) * math.cos(az1 - az2))
+        sep = math.degrees(math.acos(max(-1.0, min(1.0, cos_sep))))
         if sep < max_sep_deg:
             warnings.append({
                 "callsign": ac["callsign"],

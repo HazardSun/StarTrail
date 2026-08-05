@@ -39,14 +39,25 @@ def _is_domestic(cc: str) -> bool:
     return cc in ("CN", "HK", "MO", "TW")
 
 
+def _in_china_bbox(lat, lon) -> bool:
+    """粗略判断经纬度是否落在中国境内（含港澳台）。"""
+    try:
+        return 18.0 <= float(lat) <= 54.0 and 73.0 <= float(lon) <= 135.0
+    except (TypeError, ValueError):
+        return False
+
+
 def _suspect_vpn(cc: str) -> bool:
     """用户当前设置在国内城市，但网络出口 IP 在境外 → 极可能是 VPN/代理。
 
     此时 IP 定位结果（境外节点）与用户真实位置不符，不应覆盖手动位置。
+    判定依据：内置 40 城，或用户手动设置的经纬度落在中国境内（覆盖手填非内置城市）。
     """
     if _is_domestic(cc):
         return False
-    return config.city_name in _CN_CITIES
+    if config.city_name in _CN_CITIES:
+        return True
+    return _in_china_bbox(config.latitude, config.longitude)
 
 
 def get_location_warning() -> str:
@@ -75,8 +86,8 @@ def auto_detect_location(vpn_safe: bool = True):
             timeout=5, ttl=0,
         )
         if isinstance(data, dict) and data.get("status") == "success":
-            lat = data.get("lat", config.latitude)
-            lon = data.get("lon", config.longitude)
+            lat = data.get("lat") or config.latitude
+            lon = data.get("lon") or config.longitude
             city = data.get("city", config.city_name)
             country = data.get("country", "")
             cc = data.get("countryCode", "")

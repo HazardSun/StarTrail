@@ -149,7 +149,12 @@ def enhance_frame(frame: np.ndarray, scale: float = 1.0) -> np.ndarray:
     global _stats
     t0 = time.perf_counter()
 
-    if frame is None or frame.size == 0:
+    if frame is None or not hasattr(frame, "shape") or frame.size == 0:
+        return frame
+
+    # 只处理 HxWxC 的彩色帧：灰度 (2D) / 体数据 (4D) 直接原样返回，
+    # 否则 frame.shape[2] 会抛 IndexError 并把异常抛回渲染循环。
+    if frame.ndim != 3 or frame.shape[2] not in (3, 4):
         return frame
 
     if frame.shape[2] == 4:
@@ -167,11 +172,11 @@ def enhance_frame(frame: np.ndarray, scale: float = 1.0) -> np.ndarray:
         rgb = _bilateral_filter_np(rgb, d=3, sigma_color=25.0)
         rgb = _sharpen_np(rgb, strength=0.25)
 
-    # Upscale
+    # Upscale（rgb 双线性、alpha 最近邻，二者共用同一组索引以保证尺寸严格一致）
     if scale > 1.0:
         try:
             h, w = rgb.shape[:2]
-            nh, nw = int(h * scale), int(w * scale)
+            nh, nw = max(1, int(h * scale)), max(1, int(w * scale))
             y = np.linspace(0, h - 1, nh)
             x = np.linspace(0, w - 1, nw)
             y0 = y.astype(np.int32)
@@ -181,18 +186,21 @@ def enhance_frame(frame: np.ndarray, scale: float = 1.0) -> np.ndarray:
             ya = y - y0
             xa = x - x0
             rgb = (
-                rgb[y0][:, x0] * (1 - ya)[:, None] * (1 - xa) +
-                rgb[y0][:, x1] * (1 - ya)[:, None] * xa +
-                rgb[y1][:, x0] * ya[:, None] * (1 - xa) +
-                rgb[y1][:, x1] * ya[:, None] * xa
+                rgb[y0][:, x0] * (1 - ya)[:, None, None] * (1 - xa)[None, :, None] +
+                rgb[y0][:, x1] * (1 - ya)[:, None, None] * xa[None, :, None] +
+                rgb[y1][:, x0] * ya[:, None, None] * (1 - xa)[None, :, None] +
+                rgb[y1][:, x1] * ya[:, None, None] * xa[None, :, None]
             ).astype(np.uint8)
+            if alpha is not None:
+                # alpha 用最近邻，避免半透明边缘被插值出灰边；
+                # 关键是复用 y0/x0，保证与 rgb 的 (nh, nw) 完全对齐。
+                alpha = alpha[y0][:, x0]
         except Exception:
-            pass
+            # 放大失败时回退为不放大，但必须保证 rgb / alpha 尺寸仍然一致
+            if alpha is not None and alpha.shape[:2] != rgb.shape[:2]:
+                alpha = None
 
-    if alpha is not None:
-        if scale > 1.0:
-            ah, aw = alpha.shape[:2]
-            alpha = alpha.repeat(scale, axis=0).repeat(scale, axis=1)[:int(ah*scale), :int(aw*scale)]
+    if alpha is not None and alpha.shape[:2] == rgb.shape[:2]:
         result = np.concatenate([rgb, alpha], axis=2)
     else:
         result = rgb
@@ -208,33 +216,48 @@ def enhance_frame(frame: np.ndarray, scale: float = 1.0) -> np.ndarray:
 
 
 class AsyncEnhancer:
-    """Runs enhancement in a background thread, calls callback on completion."""
+    """异步增强：提交帧 → 后台线程推理 → 主线程回调。
+
+    使用 ``background_worker.run_in_background`` 而非裸 threading.Thread，
+    保证 callback 一定在主线程触发，规避工作线程直接调 setPixmap 等
+    Qt 接口导致的偶发崩溃（曾在 onnxruntime 推理慢路径上触发）。
+    """
 
     def __init__(self):
-        self._thread: Optional[threading.Thread] = None
-        self._callback: Optional[Callable] = None
-        self._pending = False
+        self._in_flight = False
 
     def submit(self, frame: np.ndarray, scale: float, callback: Callable):
-        if self._pending:
+        if self._in_flight:
             return
-        self._pending = True
-        self._callback = callback
-        self._thread = threading.Thread(
-            target=self._run,
-            args=(frame.copy() if frame is not None else None, scale),
-            daemon=True,
-        )
-        self._thread.start()
-
-    def _run(self, frame, scale):
         if frame is None:
-            self._pending = False
             return
-        result = enhance_frame(frame, scale)
-        self._pending = False
-        if self._callback:
-            self._callback(result)
+        self._in_flight = True
+        # 拷贝再传：调用方可能在回调前复用 frame 缓冲区
+        snapshot = frame.copy()
+        try:
+            from app.core.background_worker import run_in_background
+        except Exception:
+            # 测试/脱离 Qt 时退化为同步
+            self._in_flight = False
+            callback(enhance_frame(snapshot, scale))
+            return
+
+        def _on_done(result):
+            self._in_flight = False
+            try:
+                callback(result)
+            except Exception:
+                pass
+
+        def _on_err(_):
+            self._in_flight = False
+
+        run_in_background(
+            enhance_frame,
+            args=(snapshot, scale),
+            on_finished=_on_done,
+            on_error=_on_err,
+        )
 
 
 def get_stats() -> EnhancementStats:

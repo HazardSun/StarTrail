@@ -103,6 +103,20 @@ class Theme:
             c.setAlpha(max(0, min(255, int(a))))
         return c
 
+    @classmethod
+    def rgba(cls, value, alpha: float = 1.0) -> str:
+        """生成 Qt 样式表可用的 ``rgba(r,g,b,a)`` 字符串。
+
+        不要用 ``f"{Theme.DANGER}30"`` 这种拼接：Qt 的 8 位 hex 是
+        ``#AARRGGBB``（alpha 在前），``#FF5A5A`` + ``30`` 会被解析成
+        完全不透明的墨绿色而不是半透明红色。
+        """
+        c = cls.qcolor(value)
+        if not c.isValid():
+            c = QColor(cls.ACCENT)
+        a = max(0.0, min(1.0, float(alpha)))
+        return f"rgba({c.red()},{c.green()},{c.blue()},{a:.3f})"
+
     # ════════════════════════════════════════
     #  恒星颜色（保留）
     # ════════════════════════════════════════
@@ -311,6 +325,7 @@ class Theme:
     def scroll_style(cls):
         return f"""
             QScrollArea {{ border: none; background: transparent; }}
+            QScrollArea > QWidget {{ background: transparent; }}
             QScrollBar:vertical {{
                 background: transparent;
                 width: 8px;
@@ -372,7 +387,7 @@ class Theme:
         p.setColor(QPalette.ColorRole.WindowText, QColor(cls.TEXT_PRIMARY))
         p.setColor(QPalette.ColorRole.Base, QColor(cls.BG_SECONDARY))
         p.setColor(QPalette.ColorRole.AlternateBase, QColor("#0E1528"))
-        p.setColor(QPalette.ColorRole.Button, QColor(cls.BG_CARD))
+        p.setColor(QPalette.ColorRole.Button, cls.qcolor(cls.BG_CARD))
         p.setColor(QPalette.ColorRole.ButtonText, QColor(cls.TEXT_PRIMARY))
         p.setColor(QPalette.ColorRole.Text, QColor(cls.TEXT_PRIMARY))
         p.setColor(QPalette.ColorRole.Highlight, QColor(cls.ACCENT))
@@ -380,4 +395,16 @@ class Theme:
         p.setColor(QPalette.ColorRole.ToolTipBase, QColor(19, 27, 56, 220))
         p.setColor(QPalette.ColorRole.ToolTipText, QColor(cls.TEXT_PRIMARY))
         p.setColor(QPalette.ColorRole.Link, QColor(cls.ACCENT))
+        # ── 补全缺失角色，确保禁用态控件可读、3D/滑块控件正常 ──
+        p.setColor(QPalette.ColorRole.Light, QColor(40, 48, 74))
+        p.setColor(QPalette.ColorRole.Midlight, QColor(26, 33, 56))
+        p.setColor(QPalette.ColorRole.Mid, QColor(60, 70, 100))
+        p.setColor(QPalette.ColorRole.Dark, QColor(12, 16, 30))
+        p.setColor(QPalette.ColorRole.Shadow, QColor(0, 0, 0))
+        p.setColor(QPalette.ColorRole.BrightText, QColor(cls.TEXT_HEADING))
+        p.setColor(QPalette.ColorRole.PlaceholderText, QColor(cls.TEXT_MUTED))
+        p.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.WindowText, QColor(110, 119, 144))
+        p.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Text, QColor(110, 119, 144))
+        p.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.ButtonText, QColor(110, 119, 144))
+        p.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Base, QColor(20, 26, 44))
         app.setPalette(p)

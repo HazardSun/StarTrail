@@ -57,6 +57,11 @@ def get_info_url(obj) -> "str | None":
             return _wiki_search(name)
         return None
 
+    if obj_type in ("asteroid", "comet"):
+        if name:
+            return _wiki_search(name + (" asteroid" if obj_type == "asteroid" else " comet"))
+        return None
+
     if obj_type == "satellite":
         norad = obj.get("norad") or obj.get("norad_id")
         if norad:

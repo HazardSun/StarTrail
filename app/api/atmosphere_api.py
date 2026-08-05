@@ -146,7 +146,7 @@ def get_atmosphere_forecast():
             })
         result["hourly"] = hourly
     else:
-        result["error"] = weather.get("error", "unknown")
+        result["error"] = weather.get("error", "unknown") if isinstance(weather, dict) else "unknown"
 
     if "error" not in result:
         _FORECAST_CACHE = result

@@ -34,6 +34,7 @@ PLANET_DATA_INFO = {
 
 from PySide6.QtWidgets import QWidget, QSizePolicy
 from PySide6.QtCore import Qt, QTimer, QPointF, QRectF, QRect, Signal, QElapsedTimer
+from app.core.shutdown import safe_single_shot
 from PySide6.QtGui import (QPainter, QColor, QPen, QBrush, QLinearGradient,
                            QRadialGradient, QFont, QPainterPath, QFontMetrics,
                            QMouseEvent, QWheelEvent)
@@ -44,10 +45,24 @@ from app.api.astronomy_api import sky, DEVICE_CONFIGS, compute_satellites_bg
 
 
 def _c(hex_color, alpha=255):
-    c = QColor(hex_color)
-    if alpha < 255:
-        c.setAlpha(alpha)
-    return c
+    return Theme.qcolor(hex_color, alpha if alpha < 255 else None)
+
+
+def _num(value, default=0.0):
+    """把外部数据（API / 缓存 / 用户配置）里的字段安全转成 float。
+
+    上游 ADS-B、TLE、天气等接口时常返回 ``None`` / 空串 / 字符串数字，
+    直接参与算术会在 ``paintEvent`` 里抛异常并砍掉整帧后续绘制。
+    """
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return default
+    if f != f or f in (float("inf"), float("-inf")):
+        return default
+    return f
 
 
 _GRADIENT_CACHE_LIMIT = 256
@@ -71,6 +86,15 @@ def _make_glow(color, radius, alpha=40):
 
 HOVER_RADIUS = 12
 MAX_DSO_LABELS = 18          # 限制同时显示的 DSO 标签数量，避免标签泛滥遮盖星图
+MAX_DSO_DRAW = 600           # 每帧最多绘制的 DSO 数量（增强目录下避免卡顿）
+
+# 深空天体按类型着色，便于在星图中区分星云/星团/星系
+_DSO_CAT_COLORS = {
+    "nebula": "#E9915D",    # 星云：橙
+    "cluster": "#7EC8E3",   # 星团：青
+    "galaxy": "#B284E0",    # 星系：紫
+    "other": "#F87171",     # 其他：红
+}
 
 
 class StarChart(QWidget):
@@ -91,6 +115,7 @@ class StarChart(QWidget):
         self._aircraft = []
         self._aircraft_warnings = []
         self._dsos = []
+        self._minor = []
         self._const_lines = {}
         self._time_offset = 0
 
@@ -109,6 +134,7 @@ class StarChart(QWidget):
         self._hit_satellites_list = []
         self._hit_aircraft = []
         self._hit_dsos = []
+        self._hit_minor = []
         self._hovered_obj = None
         self._selected_obj = None
         self._mouse_pos = None
@@ -131,6 +157,7 @@ class StarChart(QWidget):
         self._show_dso_nebula = True
         self._show_dso_cluster = True
         self._show_dso_galaxy = True
+        self._show_minor = True
         self._show_constellations = True
         self._show_fov = True
 
@@ -138,14 +165,14 @@ class StarChart(QWidget):
         self._last_paint_ms = 0
         self._frame_skip_counter = 0
 
-        self._anim_timer = QTimer()
+        self._anim_timer = QTimer(self)
         self._anim_timer.timeout.connect(self._tick)
         self._anim_timer.start(1000)
 
-        self._refresh_timer = QTimer()
+        self._refresh_timer = QTimer(self)
         self._refresh_timer.timeout.connect(self.refresh)
 
-        self._zoom_label_timer = QTimer()
+        self._zoom_label_timer = QTimer(self)
         self._zoom_label_timer.setSingleShot(True)
         self._zoom_label_timer.timeout.connect(lambda: setattr(self, '_show_zoom_label', False) or self.update())
         self._show_zoom_label = False
@@ -166,7 +193,7 @@ class StarChart(QWidget):
 
         self._elapsed = QElapsedTimer()
 
-        QTimer.singleShot(0, self._deferred_init)
+        safe_single_shot(0, self._deferred_init)
 
     def set_camera_fov(self, params):
         self._camera_fov = params
@@ -179,10 +206,10 @@ class StarChart(QWidget):
     def _deferred_init(self):
         self.refresh()
         self._refresh_timer.start(600000)
-        self._network_timer = QTimer()
+        self._network_timer = QTimer(self)
         self._network_timer.timeout.connect(self._refresh_network)
         self._network_timer.start(600000)
-        QTimer.singleShot(3000, self._refresh_network)
+        safe_single_shot(3000, self._refresh_network)
 
     def set_device(self, index):
         self._device_index = index
@@ -206,11 +233,12 @@ class StarChart(QWidget):
             const_lines = sky.get_constellation_lines()
             dsos = sky.get_dso_list()
             dso_vis = sky.get_dso_visibility(dt) if config.is_pro else []
-            return stars, planets, sun, moon, const_lines, dsos, dso_vis
+            minor = sky.get_minor_bodies(dt) if config.is_pro else []
+            return stars, planets, sun, moon, const_lines, dsos, dso_vis, minor
 
         def _on_done(result):
             try:
-                stars, planets, sun, moon, const_lines, dsos, dso_vis = result
+                stars, planets, sun, moon, const_lines, dsos, dso_vis, minor = result
                 self._stars = stars
                 self._planets = planets
                 self._sun = sun
@@ -218,6 +246,7 @@ class StarChart(QWidget):
                 self._const_lines = const_lines
                 self._dsos = dsos
                 self._dso_visibility = dso_vis
+                self._minor = minor
                 self.update()
             except Exception:
                 pass
@@ -403,11 +432,6 @@ class StarChart(QWidget):
             self._is_panning = False
             self._press_pos = None
 
-    def _get_image_url(self, obj):
-        # 集中到 app.api.info_links.get_info_url，保证链接稳定可访问
-        from app.api.info_links import get_info_url
-        return get_info_url(obj)
-
     def guide_goto(self, alt, az):
         """Rotate view to center on given altitude/azimuth."""
         self._view_scale = 2.0
@@ -425,19 +449,19 @@ class StarChart(QWidget):
         self.update()
 
     def mouseDoubleClickEvent(self, event):
+        """双击：命中天体→打开详情面板；空白处→仅刷新数据。
+
+        注意：这里**不得**修改 _view_scale / _view_offset。
+        双击只做「看详情」或「刷新」，视角与缩放必须保持用户当前状态；
+        重置视角请用 R 键（见 keyPressEvent）。
+        """
         pos = event.position()
         hit = self._hit_test(pos)
         if hit:
-            url = self._get_image_url(hit)
-            if url:
-                import webbrowser
-                webbrowser.open(url)
-                return
-        self._view_scale = 1.0
-        self._view_offset = QPointF(0, 0)
-        self.refresh()
-        self._show_zoom_label = True
-        self._zoom_label_timer.start(1500)
+            from app.widgets.body_detail_panel import BodyDetailPanel
+            BodyDetailPanel(hit, parent=self.window())
+        else:
+            self.refresh()
 
     def keyPressEvent(self, event):
         if event.key() == Qt.Key.Key_R:
@@ -459,7 +483,7 @@ class StarChart(QWidget):
         best = None
         best_dist = HOVER_RADIUS * 2
 
-        for item in self._hit_suns + self._hit_moons + self._hit_satellites_list + self._hit_aircraft + self._hit_planets + self._hit_stars + self._hit_dsos:
+        for item in self._hit_suns + self._hit_moons + self._hit_satellites_list + self._hit_aircraft + self._hit_planets + self._hit_stars + self._hit_dsos + self._hit_minor:
             d = (QPointF(item["sx"], item["sy"]) - pos).manhattanLength()
             if d < best_dist:
                 best_dist = d
@@ -495,6 +519,8 @@ class StarChart(QWidget):
                 lines.append(f"注册地: {obj['country']}")
         if "ra" in obj and config.is_pro:
             lines.append(f"RA: {obj['ra']:.2f}h  Dec: {obj['dec']:.1f}°")
+        if obj_type in ("asteroid", "comet") and obj.get("distance_au"):
+            lines.append(f"距离: {obj['distance_au']:.2f} AU")
         return "<br>".join(lines)
 
     # =========================================================================
@@ -531,6 +557,7 @@ class StarChart(QWidget):
         self._hit_satellites_list.clear()
         self._hit_aircraft.clear()
         self._hit_dsos.clear()
+        self._hit_minor.clear()
 
         try:
             self._draw_zenith_marker(painter, cx, cy, radius)
@@ -549,6 +576,8 @@ class StarChart(QWidget):
             self._draw_aircraft_warnings(painter)
             if self._show_planets:
                 self._draw_planets(painter, cx, cy, radius)
+            if self._show_minor:
+                self._draw_minor(painter, cx, cy, radius)
             if self._show_dso:
                 self._draw_dso(painter, cx, cy, radius)
             self._draw_camera_fov(painter, cx, cy, radius)
@@ -776,7 +805,6 @@ class StarChart(QWidget):
                 g.setColorAt(1, QColor(base_color.red(), base_color.green(), base_color.blue(), 0))
                 return g
             glow = _get_gradient(self._gradient_cache, gkey, _make)
-            glow = self._gradient_cache[gkey]
             painter.save()
             painter.translate(p)
             painter.setBrush(QBrush(glow))
@@ -1008,6 +1036,11 @@ class StarChart(QWidget):
         zoom = self._view_scale
 
         for sat in self._satellites:
+            # 人造卫星可见性跟随当前观测设备的星等上限（与 DSO / 小行星 / 彗星一致）：
+            # 仅肉眼最亮的 ISS / 天宫 / 哈勃可见，双筒可见哨兵6 / 星链等暗卫星。
+            _sat_cutoff = min(self._device_config["mag_limit"], config.pro_settings.get("sat_max_mag", 99))
+            if sat.get("mag", 99) > _sat_cutoff:
+                continue
             traj = sat.get("trajectory", [])
             name = sat.get("name", "")
             color_str = sat.get("color", "#FFFFFF")
@@ -1075,61 +1108,88 @@ class StarChart(QWidget):
         ecx, ecy, erad = self._apply_view(cx, cy, radius)
         zoom = self._view_scale
 
+        # 整个单机绘制体都必须在 try 内：ADS-B 源常返回缺字段的脏记录
+        # （callsign / altitude_ft / velocity_kmh 任一缺失），一旦 KeyError
+        # 冒出 paintEvent，这一帧后续所有图元（行星、DSO、警告条）都不会画，
+        # 表现为「星图偶发闪烁/半帧」。
         for ac in self._aircraft:
+            if not isinstance(ac, dict):
+                continue
             try:
-                alt = ac["altitude"]
-                p = self._sky_to_screen(max(0, alt), ac["azimuth"], ecx, ecy, erad)
+                alt = _num(ac.get("altitude"), None)
+                az = _num(ac.get("azimuth"), None)
+                if alt is None or az is None:
+                    continue
+                p = self._sky_to_screen(max(0.0, alt), az, ecx, ecy, erad)
                 if not (0 < p.x() < self.width() and 0 < p.y() < self.height()):
                     continue
 
                 if alt < 0:
                     continue
 
-                traj = ac.get("trajectory", [])
+                traj = ac.get("trajectory") or []
                 if traj and zoom > 1.0:
                     pts = [p]
                     for tp in traj:
-                        pp = self._sky_to_screen(max(-5, tp["alt"]), tp["az"], ecx, ecy, erad)
-                        pts.append(pp)
+                        if not isinstance(tp, dict):
+                            continue
+                        t_alt = _num(tp.get("alt"), None)
+                        t_az = _num(tp.get("az"), None)
+                        if t_alt is None or t_az is None:
+                            continue
+                        pts.append(self._sky_to_screen(max(-5.0, t_alt), t_az, ecx, ecy, erad))
                     traj_len = len(pts)
                     for i in range(1, traj_len):
                         alpha = max(30, int(200 * (1 - i / traj_len)))
                         painter.setPen(QPen(_c("#FF6633", alpha), max(0.5, 1 / zoom), Qt.PenStyle.DashLine))
                         painter.drawLine(pts[i - 1], pts[i])
+
+                callsign = str(ac.get("callsign") or "未知")
+                self._hit_aircraft.append({
+                    **ac, "sx": p.x(), "sy": p.y(), "type": "aircraft", "name": callsign,
+                })
+
+                r = 3 * min(1.5, zoom)
+                gkey = ("#FF6633", int(r * 3))
+
+                def _make(_r=r):
+                    g = QRadialGradient(QPointF(0, 0), _r * 3)
+                    g.setCoordinateMode(QRadialGradient.CoordinateMode.ObjectBoundingMode)
+                    g.setColorAt(0, QColor(255, 100, 50, 80))
+                    g.setColorAt(1, QColor(255, 100, 50, 0))
+                    return g
+
+                glow = _get_gradient(self._gradient_cache, gkey, _make)
+                painter.save()
+                try:
+                    painter.translate(p)
+                    painter.setBrush(QBrush(glow))
+                    painter.setPen(Qt.PenStyle.NoPen)
+                    painter.drawEllipse(QPointF(0, 0), r * 3, r * 3)
+                finally:
+                    painter.restore()
+
+                painter.setBrush(QBrush(QColor(255, 120, 50)))
+                painter.drawEllipse(p, r, r)
+
+                painter.setPen(_c(Theme.WARNING, 200))
+                painter.setFont(Theme.caption())
+                label = f"✈ {callsign}"
+                tw = QFontMetrics(painter.font()).horizontalAdvance(label)
+                painter.drawText(int(p.x() - tw / 2), int(p.y() - r - 4), label)
+
+                ft = _num(ac.get("altitude_ft"), None)
+                kmh = _num(ac.get("velocity_kmh"), None)
+                sub = []
+                if ft is not None:
+                    sub.append(f"{ft:.0f}ft")
+                if kmh is not None:
+                    sub.append(f"{kmh:.0f}km/h")
+                if sub:
+                    painter.setPen(_c(Theme.TEXT_MUTED, 100))
+                    painter.drawText(int(p.x() - 25), int(p.y() + r + 12), "  ".join(sub))
             except Exception:
                 continue
-
-            self._hit_aircraft.append({
-                **ac, "sx": p.x(), "sy": p.y(), "type": "aircraft", "name": ac["callsign"],
-            })
-
-            r = 3 * min(1.5, zoom)
-            gkey = ("#FF6633", int(r * 3))
-            def _make():
-                g = QRadialGradient(QPointF(0, 0), r * 3)
-                g.setCoordinateMode(QRadialGradient.CoordinateMode.ObjectBoundingMode)
-                g.setColorAt(0, QColor(255, 100, 50, 80))
-                g.setColorAt(1, QColor(255, 100, 50, 0))
-                return g
-            glow = _get_gradient(self._gradient_cache, gkey, _make)
-            painter.save()
-            painter.translate(p)
-            painter.setBrush(QBrush(glow))
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.drawEllipse(QPointF(0, 0), r * 3, r * 3)
-            painter.restore()
-
-            painter.setBrush(QBrush(QColor(255, 120, 50)))
-            painter.drawEllipse(p, r, r)
-
-            painter.setPen(_c(Theme.WARNING, 200))
-            painter.setFont(Theme.caption())
-            label = f"✈ {ac['callsign']}"
-            tw = QFontMetrics(painter.font()).horizontalAdvance(label)
-            painter.drawText(int(p.x() - tw / 2), int(p.y() - r - 4), label)
-            painter.setPen(_c(Theme.TEXT_MUTED, 100))
-            painter.drawText(int(p.x() - 25), int(p.y() + r + 12),
-                             f"{ac['altitude_ft']:.0f}ft  {ac['velocity_kmh']:.0f}km/h")
 
     def _draw_aircraft_warnings(self, painter):
         if not config.is_pro or not self._aircraft_warnings:
@@ -1137,15 +1197,23 @@ class StarChart(QWidget):
         y = 20
         painter.setFont(Theme.font(11, bold=True))
         for w in self._aircraft_warnings[:3]:
-            fm = QFontMetrics(painter.font())
-            text = f"⚠️ {w['callsign']} 距目标 {w['separation']:.0f}°"
-            tw = fm.horizontalAdvance(text) + 20
-            painter.setBrush(QBrush(Theme.qcolor(Theme.DANGER, 200)))
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.drawRoundedRect(self.width() - tw - 16, y, tw, 24, 6, 6)
-            painter.setPen(QPen(Qt.GlobalColor.white))
-            painter.drawText(int(self.width() - tw - 8), int(y + 16), text)
-            y += 30
+            if not isinstance(w, dict):
+                continue
+            try:
+                sep = _num(w.get("separation"), None)
+                if sep is None:
+                    continue
+                fm = QFontMetrics(painter.font())
+                text = f"⚠️ {w.get('callsign') or '未知'} 距目标 {sep:.0f}°"
+                tw = fm.horizontalAdvance(text) + 20
+                painter.setBrush(QBrush(Theme.qcolor(Theme.DANGER, 200)))
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.drawRoundedRect(self.width() - tw - 16, y, tw, 24, 6, 6)
+                painter.setPen(QPen(Qt.GlobalColor.white))
+                painter.drawText(int(self.width() - tw - 8), int(y + 16), text)
+                y += 30
+            except Exception:
+                continue
 
     def _draw_planets(self, painter, cx, cy, radius):
         ecx, ecy, erad = self._apply_view(cx, cy, radius)
@@ -1206,10 +1274,53 @@ class StarChart(QWidget):
                 iw = fm.horizontalAdvance(info)
                 painter.drawText(int(p.x() - iw / 2), int(p.y() + size + 16), info)
 
+    def _draw_minor(self, painter, cx, cy, radius):
+        if not config.is_pro or not self._show_minor:
+            return
+        ecx, ecy, erad = self._apply_view(cx, cy, radius)
+        zoom = self._view_scale
+        for body in self._minor:
+            alt = body.get("altitude", -99)
+            az = body.get("azimuth", 0)
+            if alt <= 0:
+                continue
+            name = body.get("name", "")
+            color_str = body.get("color", "#C9A66B")
+            mag = body.get("mag", 9)
+            # 小行星/彗星可见性跟随当前观测设备的星等上限（与 DSO 一致）：
+            # 肉眼仅能看见最亮的小行星/大彗星，双筒/望远镜可见更多。
+            _minor_cutoff = min(self._device_config["mag_limit"], config.pro_settings.get("minor_max_mag", 99))
+            if mag > _minor_cutoff:
+                continue
+            p = self._sky_to_screen(alt, az, ecx, ecy, erad)
+            if not (0 < p.x() < self.width() and 0 < p.y() < self.height()):
+                continue
+            self._hit_minor.append({**body, "sx": p.x(), "sy": p.y(), "type": body.get("type", "asteroid")})
+            # 暗弱天体用小点；星等越小点越大
+            size = min(6.0, max(2.2, (11.0 - mag) * 0.5 * zoom))
+            base_color = QColor(color_str)
+            painter.setBrush(QBrush(base_color))
+            painter.setPen(QPen(base_color.darker(120), 1))
+            painter.drawEllipse(p, size, size)
+            # 彗星加一个小尾巴标记
+            if body.get("type") == "comet":
+                painter.setPen(QPen(base_color, 1, Qt.PenStyle.DashLine))
+                painter.drawLine(QPointF(p.x(), p.y()), QPointF(p.x() + size * 2.2, p.y() - size * 2.2))
+            painter.setPen(QPen(base_color))
+            painter.setFont(Theme.font(9, bold=True))
+            fm = QFontMetrics(painter.font())
+            tw = fm.horizontalAdvance(name)
+            painter.drawText(int(p.x() - tw / 2), int(p.y() - size - 5), name)
+
     def _draw_dso(self, painter, cx, cy, radius):
         if not config.is_pro or not config.pro_settings.get("show_dso", True):
             return
         ecx, ecy, erad = self._apply_view(cx, cy, radius)
+
+        # DSO 可见性跟随当前观测设备的星等上限：肉眼仅能看到最亮的几个深空天体，
+        # 双筒/小型望远镜可见更多，大型望远镜/相机基本全部可见。
+        _dso_cutoff = min(self._device_config["mag_limit"], config.pro_settings.get("dso_max_mag", 99))
+        _dso_min_alt = config.pro_settings.get("dso_min_alt", 0)
 
         visible_map = {}
         if hasattr(self, '_dso_visibility'):
@@ -1240,33 +1351,45 @@ class StarChart(QWidget):
             if not getattr(self, show_key, True):
                 continue
 
+            # 星等过滤（跟随观测设备的星等上限）
+            if mag > _dso_cutoff:
+                continue
+
             vis = visible_map.get(obj_id, {})
             alt_dso = vis.get("altitude", 50) if vis else 50 + (hash(obj_id) % 30)
 
             if vis and alt_dso <= 0:
                 continue
+            if alt_dso < _dso_min_alt:
+                continue
 
-            if vis and "transit_hour" in vis:
-                lst = self._jd_cache % 1 * 24
-                az_sim = (lst - obj.get("ra", 0) / 15) * 15 % 360
+            if vis and vis.get("azimuth") is not None:
+                az_sim = vis["azimuth"]
             else:
+                # 可见性数据缺失时的兜底（极少见）：用稳定哈希避免每帧抖动
                 az_sim = hash(obj_id) % 360
 
             p = self._sky_to_screen(max(1, alt_dso), az_sim, ecx, ecy, erad)
             if not (0 < p.x() < self.width() and 0 < p.y() < self.height()):
                 continue
 
+            # 亮度归一化：星等越小越亮 → b 越大（天体固有亮度，与设备无关；设备只决定"是否显示"）
+            b = max(0.0, min(1.0, (12.0 - mag) / 8.0))
             alt_str = vis.get("altitude", "?") if vis else "?"
             candidates.append({
                 "obj": obj, "obj_id": obj_id, "name": name, "obj_type": obj_type,
                 "mag": mag, "alt_dso": alt_dso, "alt_str": alt_str,
-                "p": p, "dcat": dcat, "vis": vis,
+                "az_sim": az_sim,
+                "p": p, "dcat": dcat, "vis": vis, "brightness": b,
             })
 
-        # ── 按高度排序（最高的优先显示标签） ──
-        candidates.sort(key=lambda c: c["alt_dso"], reverse=True)
+        # ── 按亮度（星等升序）优先排序，最亮目标优先显示标签 ──
+        candidates.sort(key=lambda c: (c["mag"], -c["alt_dso"]))
+        # 绘制数量上限，避免增强目录下每帧绘制过多点导致卡顿
+        if len(candidates) > MAX_DSO_DRAW:
+            candidates = candidates[:MAX_DSO_DRAW]
 
-        # ── 限制带标签的 DSO 数量，其余只画小点 ──
+        # ── 限制带标签的 DSO 数量（最亮的优先带标签），其余只画小点 ──
         labeled = candidates[:MAX_DSO_LABELS]
         dot_only = candidates[MAX_DSO_LABELS:]
 
@@ -1279,12 +1402,16 @@ class StarChart(QWidget):
             name = item["name"]
             mag = item["mag"]
             alt_str = item["alt_str"]
+            b = item["brightness"]
+            col = _DSO_CAT_COLORS.get(item["dcat"], _DSO_CAT_COLORS["other"])
+            r = 4 + int(round(b * 4))            # 标记半径 4~8px，亮者更大
+            alpha = int(round(120 + b * 135))    # 透明度 120~255，亮者更清晰
 
             self._hit_dsos.append({
                 "name": f"{obj_id} ({name})",
                 "type": "dso",
                 "obj_type": item["obj_type"],
-                "altitude": item["alt_dso"], "azimuth": 0,
+                "altitude": item["alt_dso"], "azimuth": item["az_sim"],
                 "sx": p.x(), "sy": p.y(),
                 "desc": obj.get("desc", ""),
                 "altitude_str": alt_str,
@@ -1294,14 +1421,18 @@ class StarChart(QWidget):
                 "bortle": obj.get("bortle", 9),
             })
 
-            painter.setPen(QPen(_c(Theme.DANGER, 180), 1.2))
+            painter.setPen(QPen(_c(col, alpha), 1.2))
             painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawEllipse(p, 5, 5)
+            painter.drawEllipse(p, r, r)
+            if b > 0.5:   # 较亮天体加一层填充光晕
+                painter.setBrush(QBrush(_c(col, int(round(b * 45)))))
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.drawEllipse(p, r, r)
 
             # 标签文字裁剪到控件边界内
             label_x = int(p.x() + 8)
             label_y = int(p.y() + 4)
-            painter.setPen(_c(Theme.DANGER, 100))
+            painter.setPen(_c(col, 100))
             painter.setFont(Theme.caption())
             label = f"{obj_id} ({name})"
             # 只在文字不会超出右边界时才绘制
@@ -1313,12 +1444,28 @@ class StarChart(QWidget):
                 if label_x + fm.horizontalAdvance(sub) < w - 10:
                     painter.drawText(label_x, label_y + 16, sub)
 
-        # ── 超出限额的 DSO 只画极淡小点（无标签） ──
+        # ── 超出限额的 DSO 只画按亮度着色的小点（无标签） ──
         for item in dot_only:
             p = item["p"]
+            b = item["brightness"]
+            col = _DSO_CAT_COLORS.get(item["dcat"], _DSO_CAT_COLORS["other"])
+            r = 2 + int(round(b * 2))           # 小点 2~4px
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QBrush(_c(Theme.DANGER, 25)))
-            painter.drawEllipse(p, 2, 2)
+            painter.setBrush(QBrush(_c(col, int(round(35 + b * 60)))))
+            painter.drawEllipse(p, r, r)
+            self._hit_dsos.append({
+                "name": f"{item['obj_id']} ({item['name']})",
+                "type": "dso",
+                "obj_type": item["obj_type"],
+                "altitude": item["alt_dso"], "azimuth": item["az_sim"],
+                "sx": p.x(), "sy": p.y(),
+                "desc": item["obj"].get("desc", ""),
+                "altitude_str": item.get("alt_str", "?"),
+                "mag": item["mag"], "id": item["obj_id"],
+                "size": item["obj"].get("size", 0),
+                "dist_ly": item["obj"].get("dist_ly", 0),
+                "bortle": item["obj"].get("bortle", 9),
+            })
 
     # =========================================================================
     # 交互反馈
@@ -1424,8 +1571,10 @@ class StarChart(QWidget):
             if obj.get("country"):
                 lines.append(f"注册地: {obj['country']}")
 
-        mag = obj.get("mag") or obj.get("magnitude", "")
-        if mag:
+        mag = obj.get("mag")
+        if mag is None:
+            mag = obj.get("magnitude", None)
+        if mag is not None:
             lines.append(f"星等:  {mag}")
 
         if is_dso:
@@ -1455,7 +1604,10 @@ class StarChart(QWidget):
             if sd:
                 spec, dist_ly, color_desc, _ = sd
                 lines.append(f"光谱:  {spec} ({color_desc})")
-                d_str = f"{dist_ly:.1f} ly" if dist_ly < 1000 else f"{dist_ly/1000:.1f} kly"
+                if dist_ly and dist_ly > 0:
+                    d_str = f"{dist_ly:.1f} ly" if dist_ly < 1000 else f"{dist_ly/1000:.1f} kly"
+                else:
+                    d_str = "未知"
                 lines.append(f"距离:  {d_str}")
             lines.append(f"类型:  恒星 (主序星)")
         elif obj_type == "planet":
@@ -1480,16 +1632,10 @@ class StarChart(QWidget):
             lines.append(f"距离:        {obj['distance_au']:.2f} AU")
         if obj.get("desc"):
             lines.append(f"描述: {obj['desc']}")
-        if is_dso:
-            dso_id = obj.get("id", "")
-            if dso_id:
-                lines.append(f"🛸 科学图像: 双击以在浏览器打开")
-        elif is_sat:
-            lines.append(f"🛰 卫星追踪: 双击在 N2YO.com 打开")
-        elif is_ac and obj.get("registration"):
-            lines.append(f"📷 JetPhotos: 双击查看注册号图片")
-        elif obj_type in ("star", "planet", "sun", "moon"):
-            lines.append(f"📖 详细知识: 双击了解详情")
+        # 所有天体统一提示：双击一律打开内置详情面板（不再跳转外部站点），
+        # 因此不按类型区分站点名，避免出现「在 N2YO.com 打开」等与实际行为不符的文案，
+        # 也避免小行星/彗星等类型完全没有提示行。
+        lines.append("📖 详细知识: 双击了解详情")
         lines.append("")
         lines.append("[点击空白处关闭]")
 

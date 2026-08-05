@@ -46,9 +46,9 @@ class GlassCard(QFrame):
         radius = Theme.CORNER_RADIUS_MD
 
         # Background
-        bg_color = QColor(19, 27, 56, 170)
+        bg_color = QColor(19, 27, 56, 210)
         if self._hovered:
-            bg_color = QColor(24, 33, 68, 195)
+            bg_color = QColor(24, 33, 68, 225)
 
         painter.setBrush(QBrush(bg_color))
         painter.setPen(Qt.PenStyle.NoPen)
