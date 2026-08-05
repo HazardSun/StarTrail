@@ -3,6 +3,11 @@
 > 审查人：高见远（架构师）｜范围：`app/` 下全部 37 个 `.py` ｜环境：Windows + PySide6 6.11.1（无头 offscreen 验证）
 > 审查性质：**只读**，未修改任何源码。结论基于代码走查 + 无头实例化/插桩验证。
 
+> ⚠️ **适用版本说明**：本审查基于 **v1.1.0**（撰写时 `app/` 共 37 个 `.py`）。截至 **v1.2.0**，`app/` 已增至 40 个 `.py`，部分问题已被修复或受后续重构影响：
+> - **F1（主线程 TLE 网络阻塞）、F5（LoadingOverlay 忙等重绘）经复核已在 v1.2.0 修复**，详见各条目标注与第 5 节。
+> - **F2–F4、F6–F12 未经 v1.2.0 逐条复核**，文中行号可能已偏移，引用前请以当前代码为准。
+> 本文件作为历史技术债快照保留，请勿据此"修复一个已修复的问题"。
+
 ## 0. 方法与环境结论
 
 - 通读 `app/` 全部 37 个文件，重点审查 `main_window.py`、`views/*`、`widgets/star_chart.py`、`gl_hybrid_chart.py`、`gl_star_chart.py`、`widgets/seeing_chart.py` 及 `api/astronomy_api.py`、`api/client.py`、`core/background_worker.py`。
@@ -16,7 +21,7 @@
 
 ---
 
-### F1 ｜ `app/widgets/star_chart.py:224` ｜ 主线程阻塞（网络） ｜ **高** ｜ [确认]
+### F1 ｜ `app/widgets/star_chart.py:224` ｜ 主线程阻塞（网络） ｜ **高** ｜ [确认] ｜ **[v1.2.0 已修复]**
 
 - **问题描述**：`_refresh_network()`（由 `QTimer.singleShot(3000, …)` 与 `_network_timer` 600000 触发，仅专业模式）在 GUI 线程**同步**调用 `bg_data = sky.get_satellite_positions_bg(dt)`；而 `get_satellite_positions_bg`（`astronomy_api.py:961`）内部直接调用 `self._fetch_tle()` → `get_session().get(url, timeout=10)`（`astronomy_api.py:803`）——这是一个**阻塞式网络请求**。卫星位置的后台计算（`compute_satellites_bg`）虽在后台，但**取 TLE 这一步却发生在主线程**。
 - **影响**：在 TLE 缓存缺失 / 首次运行 / 每小时过期时（本地 `~/.startrail/tle_cache.json` 不存在），UI 线程会被 Celestrak 请求**同步冻结，最坏约 10 秒**（超时 10s），表现为界面假死、动画/鼠标无响应。这是全应用最严重、也最易被复现的卡顿点。
@@ -46,7 +51,7 @@
 
 ---
 
-### F5 ｜ `app/widgets/loading_overlay.py:20-22,36` ｜ QTimer 误用（忙等重绘） ｜ **中** ｜ [确认][全局]
+### F5 ｜ `app/widgets/loading_overlay.py:20-22,36` ｜ QTimer 误用（忙等重绘） ｜ **中** ｜ [确认][全局] ｜ **[v1.2.0 已修复]**
 
 - **问题描述**：`LoadingOverlay._timer = QTimer()` 后直接 `self._timer.start()`，**未设置 interval**。QTimer 默认 interval 为 0 → 在每个事件循环周期都触发 → loading 转圈在可见期间以**最高频率（接近忙等）不停重绘**，既浪费 CPU，又让旋转动画抖动/速过快。
 - **优化建议**：启动前 `self._timer.setInterval(40)`（约 25fps）或 `self._timer.start(40)`。
@@ -116,11 +121,11 @@
 
 | 编号 | 类型 | 严重度 | 路径 | 一句话 |
 |------|------|--------|------|--------|
-| F1 | 主线程阻塞（网络） | **高** | StarChart回退（专业模式） | `_refresh_network` 在主线程同步下载 TLE，最坏冻结 ~10s |
+| F1 | 主线程阻塞（网络） | **高** | StarChart回退（专业模式） | `_refresh_network` 在主线程同步下载 TLE，最坏冻结 ~10s **（v1.2.0 已修复：已改为 `run_in_background`）** |
 | F2 | 重绘风暴 | **高** | 全局（鼠标移动） | 星图每鼠标移动整图重绘（含多重渐变星体） |
 | F3 | 重绘风暴（冗余计算） | 中 | StarChart回退 | 星座线每帧 O(连线×星) 重复匹配 |
 | F4 | 重绘风暴（冗余计算） | 中 | StarChart回退 | 航空器邻近告警每帧重算 |
-| F5 | QTimer 误用（忙等） | 中 | 全局 | LoadingOverlay timer 未设 interval（0ms 忙等重绘） |
+| F5 | QTimer 误用（忙等） | 中 | 全局 | LoadingOverlay timer 未设 interval（0ms 忙等重绘） **（v1.2.0 已修复：`start(40)`）** |
 | F6 | 重绘风暴（冗余计算） | 中 | 默认GL | GLHybrid 每帧重算 DSO 高度/方位 + 循环内 `_approx_lst` |
 | F7 | 主线程阻塞（计算） | 中 | 全局 | forecast/calendar 切换时同步 Skyfield 计算（含潜在主线程 BSP 加载） |
 | F8 | QTimer 误用 | 低/中 | 默认GL（GLStarChart 死代码） | GLStarChart 33ms 常驻无门控重绘 |
@@ -163,5 +168,6 @@
 
 ## 5. 备注
 
+- **v1.2.0 状态更新**：F1（主线程 TLE 网络阻塞）已在 `StarChart._refresh_network` 中改用 `run_in_background` 修复；F5（LoadingOverlay 忙等）已将定时器改为 `start(40)` 修复。F2–F4、F6–F12 未经本次复核，行号可能已偏移，引用前请核对当前代码。
 - **默认渲染器是 GLHybridChart**（`gl_renderer=True`）。因此 F2/F6/F8 是**默认路径**的日常体验项；F1/F3/F4/F9 仅在用户关闭 GL 渲染器（`gl_renderer=False`，回退到 QWidget `StarChart`）时触发——但 F1 在该路径下严重度最高，仍应优先修。
 - 全局已正确使用的后台化样例（可作为修复范本）：`forecast_view._update_astronomy`、`calendar_view:592`（`get_satellite_positions` 网络已在后台）、`GLHybridChart._refresh_net`、`StarChart._refresh_async`、`sky_view` 的各类 `run_in_background` 抓取。说明项目已有成熟的 `background_worker` 机制，F1/F7 仅需「把同步调用挪进已有机制」。
