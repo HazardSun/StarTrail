@@ -37,3 +37,12 @@ Thumbs.db
 
 # Empty leftover dir
 resources/
+
+# Dev/runtime cache & temp files
+.cache/
+IC_tmp.csv
+*.tmp
+
+# Generated diagnostic images
+tools/_*.png
+_diag_*.png
