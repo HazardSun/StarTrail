@@ -1,7 +1,9 @@
 import math
+import threading
+from dataclasses import dataclass
 
 from app.config import config
-from app.api.client import cached_get
+from app.api.client import get_session
 
 CITIES = [
     ("北京", 39.9042, 116.4074), ("上海", 31.2304, 121.4737),
@@ -26,131 +28,103 @@ CITIES = [
     ("香港", 22.3193, 114.1694), ("澳门", 22.1987, 113.5439),
 ]
 
-_address_cache = None
-last_location_warning = ""
+
+class LocationUnavailable(Exception):
+    """A location request produced no usable observation site."""
 
 
-# 内置城市列表全部为国内城市（含港澳台），用于判断“出口 IP 在境外”是否可疑
-_CN_CITIES = {c[0] for c in CITIES}
+@dataclass(frozen=True)
+class LocationFix:
+    city: str
+    latitude: float
+    longitude: float
+    source: str
+    utc_offset_minutes: int | None = None
+    accuracy_m: float | None = None
+    address: str = ""
+
+    def description(self):
+        if self.accuracy_m is None:
+            return self.source
+        return f"{self.source} · 系统估计精度 {self.accuracy_m:,.0f} 米"
 
 
-def _is_domestic(cc: str) -> bool:
-    """CN/HK/MO/TW 均视为境内，避免把港澳台用户误判为 VPN。"""
-    return cc in ("CN", "HK", "MO", "TW")
+def validate_coords(lat, lon):
+    def valid(value, limit):
+        return (isinstance(value, (int, float)) and not isinstance(value, bool)
+                and math.isfinite(value) and -limit <= value <= limit)
+
+    if not valid(lat, 90) or not valid(lon, 180):
+        raise LocationUnavailable("定位服务返回的经纬度无效")
+    return float(lat), float(lon)
 
 
-def _in_china_bbox(lat, lon) -> bool:
-    """粗略判断经纬度是否落在中国境内（含港澳台）。"""
+def ip_estimate(city, latitude, longitude, vpn_safe=True):
+    """Return only a candidate. Never send observer coordinates or change preferences."""
     try:
-        return 18.0 <= float(lat) <= 54.0 and 73.0 <= float(lon) <= 135.0
-    except (TypeError, ValueError):
-        return False
+        # Keep the configured network route. Retrying a failed proxy directly
+        # would locate a different egress and disclose its address.
+        response = get_session().get("https://ipwho.is/", params={
+            "fields": "success,country_code,region,city,latitude,longitude,timezone",
+        }, timeout=(4, 6), allow_redirects=False)
+        response.raise_for_status()
+        data = response.json()
+    except (OSError, ValueError) as exc:
+        raise LocationUnavailable("IP 估算服务不可用，请检查网络或手动输入坐标") from exc
+    if not isinstance(data, dict) or data.get("success") is not True:
+        raise LocationUnavailable("IP 估算服务未返回位置")
+    lat, lon = validate_coords(data.get("latitude"), data.get("longitude"))
+    cc = data.get("country_code")
+    if not isinstance(cc, str) or len(cc) != 2 or not cc.isalpha():
+        raise LocationUnavailable("IP 估算服务未返回有效的国家或地区")
+    if vpn_safe and cc.upper() not in ("CN", "HK", "MO", "TW"):
+        if city in get_city_names() or 18 <= latitude <= 54 and 73 <= longitude <= 135:
+            raise LocationUnavailable("网络出口位于境外，可能正在使用 VPN 或代理，请核对并手动输入坐标")
+    region, ip_city = (v.strip()[:120] if isinstance(v, str) else ""
+                       for v in (data.get("region"), data.get("city")))
+    timezone = data.get("timezone")
+    seconds = timezone.get("offset") if isinstance(timezone, dict) else None
+    offset = (seconds // 60 if type(seconds) is int and -50400 <= seconds <= 50400
+              and seconds % 60 == 0 else None)
+    return LocationFix(_find_nearest_city(lat, lon) or ip_city or "IP 估算地点",
+                       lat, lon, "IP 出口估算", offset,
+                       address=" · ".join(dict.fromkeys(v for v in (region, ip_city) if v)))
 
 
-def _suspect_vpn(cc: str) -> bool:
-    """用户当前设置在国内城市，但网络出口 IP 在境外 → 极可能是 VPN/代理。
-
-    此时 IP 定位结果（境外节点）与用户真实位置不符，不应覆盖手动位置。
-    判定依据：内置 40 城，或用户手动设置的经纬度落在中国境内（覆盖手填非内置城市）。
-    """
-    if _is_domestic(cc):
-        return False
-    if config.city_name in _CN_CITIES:
-        return True
-    return _in_china_bbox(config.latitude, config.longitude)
-
-
-def get_location_warning() -> str:
-    """返回最近一次自动定位时的提示（如 VPN 告警），无则空字符串。"""
-    return last_location_warning
-
-
-def auto_detect_location(vpn_safe: bool = True):
-    """通过 ip-api 获取当前位置。
-
-    返回 ``(city, lat, lon)``。当检测到 VPN/代理导致出口 IP 在境外时，
-    为不破坏用户真实（手动设置的）位置，返回 ``(None, 当前lat, 当前lon)``
-    并在 :data:`last_location_warning` 中写入告警文案，由调用方决定是否更新。
-
-    全程使用 HTTPS，密钥无关，失败时优雅回退到已保存的配置。
-    """
-    global _address_cache, last_location_warning
-    last_location_warning = ""
-    try:
-        data = cached_get(
-            "https://ip-api.com/json/",
-            params={
-                "lang": "zh-CN",
-                "fields": "status,message,country,countryCode,regionName,city,district,zip,isp,lat,lon",
-            },
-            timeout=5, ttl=0,
-        )
-        if isinstance(data, dict) and data.get("status") == "success":
-            lat = data.get("lat") or config.latitude
-            lon = data.get("lon") or config.longitude
-            city = data.get("city", config.city_name)
-            country = data.get("country", "")
-            cc = data.get("countryCode", "")
-
-            _address_cache = {
-                "city": city,
-                "region": data.get("regionName", ""),
-                "district": data.get("district", ""),
-                "zip": data.get("zip", ""),
-                "isp": data.get("isp", ""),
-                "lat": lat,
-                "lon": lon,
-                "country": country,
-                "countryCode": cc,
-            }
-
-            if vpn_safe and _suspect_vpn(cc):
-                # 出口 IP 在境外，IP 定位不可信 —— 保留用户手动设置的真实位置
-                last_location_warning = (
-                    f"检测到网络出口位于境外（{country or cc}），"
-                    f"可能是 VPN/代理，IP 定位不可信。已保留你手动设置的「{config.city_name}」"
-                )
-                return None, config.latitude, config.longitude
-
-            matched_city = _find_nearest_city(lat, lon)
-            return matched_city or city, lat, lon
-    except Exception:
-        pass
-    return config.city_name, config.latitude, config.longitude
+def saved_location_detail():
+    info = config.pro_settings.get("observation_location")
+    if (isinstance(info, dict) and info.get("city") == config.city_name
+            and info.get("latitude") == config.latitude and info.get("longitude") == config.longitude):
+        return {key: value for key in ("description", "address")
+                if isinstance(value := info.get(key), str)}
+    return {}
 
 
 def get_full_address():
-    if _address_cache:
-        # VPN 场景下缓存的是境外地址，不应展示为“当前位置”
-        if last_location_warning and not _is_domestic(_address_cache.get("countryCode", "")):
-            return config.city_name
-        parts = [p for p in [
-            _address_cache.get("region"),
-            _address_cache.get("city"),
-            _address_cache.get("district"),
-        ] if p]
-        return " · ".join(parts) if parts else None
+    """Only show an address returned for the observation site the user accepted."""
+    return saved_location_detail().get("address") or None
 
+
+# Compatibility for scripts using the legacy tuple API. Keep status per caller.
+_legacy = threading.local()
+
+
+def get_location_warning():
+    return getattr(_legacy, "warning", "")
+
+
+def last_location_succeeded():
+    return getattr(_legacy, "ok", False)
+
+
+def auto_detect_location(vpn_safe=True):
     try:
-        data = cached_get(
-            "https://ip-api.com/json/",
-            params={"lang": "zh-CN", "fields": "status,countryCode,regionName,city,district"},
-            timeout=5, ttl=0,
-        )
-        if isinstance(data, dict) and data.get("status") == "success":
-            cc = data.get("countryCode", "")
-            if last_location_warning and not _is_domestic(cc):
-                return config.city_name
-            parts = [p for p in [
-                data.get("regionName", ""),
-                data.get("city", ""),
-                data.get("district", ""),
-            ] if p]
-            if parts:
-                return " · ".join(parts)
-    except Exception:
-        pass
-    return None
+        fix = ip_estimate(config.city_name, config.latitude, config.longitude, vpn_safe)
+    except LocationUnavailable as exc:
+        _legacy.ok, _legacy.warning = False, str(exc)
+        return None, config.latitude, config.longitude
+    _legacy.ok, _legacy.warning = True, ""
+    return fix.city, fix.latitude, fix.longitude
 
 
 def _find_nearest_city(lat, lon):
@@ -161,7 +135,7 @@ def _find_nearest_city(lat, lon):
         lat2, lon2 = math.radians(clat), math.radians(clon)
         dlat, dlon = lat2 - lat1, lon2 - lon1
         a = math.sin(dlat / 2) ** 2 + math.cos(lat1) * math.cos(lat2) * math.sin(dlon / 2) ** 2
-        c = 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
+        c = 2 * math.atan2(math.sqrt(a), math.sqrt(max(0.0, 1 - a)))
         dist_km = 6371 * c
         if dist_km < best_dist_km:
             best = name

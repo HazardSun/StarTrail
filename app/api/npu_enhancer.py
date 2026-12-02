@@ -1,29 +1,30 @@
-"""NPU-accelerated AI image enhancement module.
+"""Run the bundled RGB denoiser on DirectML or CPU, with a NumPy fallback."""
+from __future__ import annotations
 
-Hardware priority: DML (DirectML/NPU) → CPU fallback.
-Uses data/models/denoiser.onnx for real NPU inference.
-"""
 import time
 import threading
-import os
+import logging
 from pathlib import Path
-import numpy as np
 from enum import Enum
 from dataclasses import dataclass
-from typing import Optional, Callable
+from typing import TYPE_CHECKING, Callable
 
-_HAS_ONNX = False
-_DML_SESSION = None
+if TYPE_CHECKING:
+    import numpy as np
+
+_CPU_PROVIDER = "CPUExecutionProvider"
+_DML_PROVIDER = "DmlExecutionProvider"
+# On the Radeon 780M transfers cost more than inference saves on small previews.
+_DML_MIN_PIXELS = 1024 * 768
+_sessions = {}
 _MODEL_PATH = Path(__file__).parent.parent.parent / "data" / "models" / "denoiser.onnx"
-try:
-    import onnxruntime
-    _HAS_ONNX = True
-except ImportError:
-    pass
+_model_lock = threading.Lock()
+_dml_run_lock = threading.Lock()
 
 
 class DeviceType(Enum):
-    NPU = "NPU (DirectML)"
+    # DirectML 只是执行后端；它可能跑在 GPU 或 NPU 上，不能直接宣称“NPU”。
+    NPU = "DirectML"
     CPU = "CPU"
     NONE = "N/A"
 
@@ -41,9 +42,8 @@ _lock = threading.Lock()
 
 
 def detect_device() -> DeviceType:
-    if not _HAS_ONNX:
-        return DeviceType.NONE
     try:
+        import onnxruntime
         providers = onnxruntime.get_available_providers()
         if "DmlExecutionProvider" in providers:
             return DeviceType.NPU
@@ -52,54 +52,65 @@ def detect_device() -> DeviceType:
         return DeviceType.NONE
 
 
-def _load_model():
-    """Load the ONNX denoiser model into the DML session."""
-    global _DML_SESSION
-    if not _HAS_ONNX or not _MODEL_PATH.exists():
-        print(f"[NPU] Model not found at {_MODEL_PATH}, using CPU fallback")
-        return False
+def _load_model(provider):
+    if not _MODEL_PATH.is_file():
+        return None
     try:
-        device = detect_device()
+        import onnxruntime
+        if provider not in onnxruntime.get_available_providers():
+            return None
         opts = onnxruntime.SessionOptions()
-        opts.graph_optimization_level = onnxruntime.GraphOptimizationLevel.ORT_ENABLE_ALL
-        opts.enable_cpu_mem_arena = True
-        if device == DeviceType.NPU:
-            providers = [("DmlExecutionProvider", {"device_id": 0}), "CPUExecutionProvider"]
-        else:
-            providers = ["CPUExecutionProvider"]
-        _DML_SESSION = onnxruntime.InferenceSession(str(_MODEL_PATH), opts, providers=providers)
-        print(f"[NPU] Model loaded on {device.value}")
-        return True
-    except Exception as e:
-        print(f"[NPU] Model load failed: {e}")
-        return False
+        if provider == _DML_PROVIDER:
+            opts.enable_mem_pattern = False
+            opts.execution_mode = onnxruntime.ExecutionMode.ORT_SEQUENTIAL
+        session = onnxruntime.InferenceSession(str(_MODEL_PATH), opts, providers=[provider])
+        if session.get_providers()[0] == provider:
+            session.disable_fallback()
+            return session
+    except ImportError:
+        pass
+    except Exception:
+        logging.getLogger(__name__).warning("增强模型无法使用 %s", provider, exc_info=True)
+    return None
+
+
+def _ensure_model(provider):
+    with _model_lock:
+        if provider not in _sessions:
+            _sessions[provider] = _load_model(provider)
+        return _sessions[provider]
 
 
 def _bilateral_filter_np(img: np.ndarray, d: int = 3, sigma_color: float = 30.0) -> np.ndarray:
-    """CPU bilateral filter fallback."""
-    h, w, c = img.shape
-    out = img.copy().astype(np.float32)
+    """Filter the interior in strips to bound scratch memory on full-size frames."""
+    import numpy as np
+    h, w = img.shape[:2]
     half = d // 2
-    space_kernel = np.zeros((d, d), dtype=np.float32)
-    for i in range(d):
-        for j in range(d):
-            space_kernel[i, j] = np.exp(-((i - half) ** 2 + (j - half) ** 2) / 2.0)
-    for y in range(half, h - half):
-        for x in range(half, w - half):
-            patch = img[y - half:y + half + 1, x - half:x + half + 1].astype(np.float32)
-            center = img[y, x].astype(np.float32)
-            cd = np.sum((patch - center) ** 2, axis=2)
-            ck = np.exp(-cd / (2 * sigma_color ** 2))
-            k = space_kernel * ck
-            k /= k.sum()
-            for ch in range(c):
-                out[y, x, ch] = np.sum(patch[:, :, ch] * k)
-    return np.clip(out, 0, 255).astype(np.uint8)
+    out = np.clip(img, 0, 255).astype(np.uint8) if img.dtype != np.uint8 else img.copy()
+    if half == 0 or min(h, w) < d:
+        return out
+    for y in range(half, h - half, 64):
+        end = min(y + 64, h - half)
+        strip = img[y-half:end+half].astype(np.float32)
+        center = strip[half:half+end-y, half:w-half]
+        weighted = np.zeros_like(center)
+        total = np.zeros(center.shape[:2], dtype=np.float32)
+        for dy in range(d):
+            for dx in range(d):
+                near = strip[dy:dy+end-y, dx:dx+w-2*half]
+                diff = near - center
+                distance = np.einsum("ijk,ijk->ij", diff, diff)
+                spatial = np.exp(-((dy-half)**2 + (dx-half)**2) / 2.)
+                weight = np.exp(distance * (-.5 / sigma_color**2)) * np.float32(spatial)
+                weighted += near * weight[:, :, None]
+                total += weight
+        out[y:end, half:w-half] = np.clip(weighted / total[:, :, None], 0, 255)
+    return out
 
 
 def _sharpen_np(img: np.ndarray, strength: float = 0.3) -> np.ndarray:
     """CPU box-blur unsharp mask fallback."""
-    from numpy.lib.stride_tricks import sliding_window_view
+    import numpy as np
     k = 3
     pad = k // 2
     padded = np.pad(img.astype(np.float32), ((pad, pad), (pad, pad), (0, 0)), mode='edge')
@@ -113,39 +124,21 @@ def _sharpen_np(img: np.ndarray, strength: float = 0.3) -> np.ndarray:
     return np.clip(sharpened, 0, 255).astype(np.uint8)
 
 
-def _run_onnx_inference(rgb: np.ndarray) -> np.ndarray:
-    """Run the ONNX model on an RGB frame using DML/NPU.
-
-    rgb: (H, W, 3) uint8 numpy array.
-    Returns enhanced (H, W, 3) uint8 numpy array.
-    """
-    global _DML_SESSION
-    if _DML_SESSION is None:
-        return rgb
-
-    try:
-        h, w = rgb.shape[:2]
-        # ONNX model expects (1, 3, H, W) float32
-        inp = rgb.astype(np.float32).transpose(2, 0, 1)[np.newaxis, ...]
-        inp /= 255.0
-
-        io = onnxruntime.IOBinding(_DML_SESSION)
-        io.bind_cpu_input("input", inp)
-        out_tensor = onnxruntime.OrtValue.ortvalue_from_shape_and_type(
-            [1, 3, h, w], np.float32, "dml"
-        )
-        io.bind_output("output", out_tensor)
-        _DML_SESSION.run_with_iobinding(io)
-        result = out_tensor.numpy()
-
-        result = np.clip(result[0].transpose(1, 2, 0) * 255.0, 0, 255).astype(np.uint8)
-        return result
-    except Exception:
-        return rgb
+def _run_onnx_inference(rgb: np.ndarray, session, provider) -> np.ndarray:
+    """Use the session's execution provider with host-side NumPy inputs and outputs."""
+    import numpy as np
+    tensor = np.array(rgb.transpose(2, 0, 1)[None], dtype=np.float32, copy=True, order="C")
+    tensor /= 255.0
+    if provider == _DML_PROVIDER:
+        with _dml_run_lock:
+            output, = session.run(["output"], {"input": tensor})
+    else:
+        output, = session.run(["output"], {"input": tensor})
+    return np.clip(output[0].transpose(1, 2, 0) * 255.0, 0, 255).astype(np.uint8)
 
 
 def enhance_frame(frame: np.ndarray, scale: float = 1.0) -> np.ndarray:
-    """Enhance a single frame using NPU or CPU fallback."""
+    """Enhance an RGB(A) image and preserve its alpha channel."""
     global _stats
     t0 = time.perf_counter()
 
@@ -157,18 +150,30 @@ def enhance_frame(frame: np.ndarray, scale: float = 1.0) -> np.ndarray:
     if frame.ndim != 3 or frame.shape[2] not in (3, 4):
         return frame
 
-    if frame.shape[2] == 4:
-        rgb = frame[:, :, :3].copy()
-        alpha = frame[:, :, 3:4].copy()
-    else:
-        rgb = frame.copy()
-        alpha = None
+    import numpy as np
+    rgb = frame[:, :, :3]
+    alpha = frame[:, :, 3:4] if frame.shape[2] == 4 else None
 
-    # NPU/ONNX inference path
-    if _DML_SESSION is not None:
-        rgb = _run_onnx_inference(rgb)
+    enhanced = None
+    device = DeviceType.CPU
+    large = frame.shape[0] * frame.shape[1] >= _DML_MIN_PIXELS
+    for provider in ((_DML_PROVIDER, _CPU_PROVIDER) if large else (_CPU_PROVIDER,)):
+        session = _ensure_model(provider)
+        if session is None:
+            continue
+        try:
+            enhanced = _run_onnx_inference(rgb, session, provider)
+            if provider == _DML_PROVIDER:
+                device = DeviceType.NPU
+            break
+        except Exception:
+            logging.getLogger(__name__).warning("%s 增强推理失败", provider, exc_info=True)
+            if provider == _DML_PROVIDER:
+                with _model_lock:
+                    _sessions[provider] = None
+    if enhanced is not None:
+        rgb = enhanced
     else:
-        # CPU fallback
         rgb = _bilateral_filter_np(rgb, d=3, sigma_color=25.0)
         rgb = _sharpen_np(rgb, strength=0.25)
 
@@ -192,9 +197,8 @@ def enhance_frame(frame: np.ndarray, scale: float = 1.0) -> np.ndarray:
                 rgb[y1][:, x1] * ya[:, None, None] * xa[None, :, None]
             ).astype(np.uint8)
             if alpha is not None:
-                # alpha 用最近邻，避免半透明边缘被插值出灰边；
-                # 关键是复用 y0/x0，保证与 rgb 的 (nh, nw) 完全对齐。
-                alpha = alpha[y0][:, x0]
+                # Round to the closest source pixel at the same coordinates as RGB.
+                alpha = alpha[(y + .5).astype(np.intp)][:, (x + .5).astype(np.intp)]
         except Exception:
             # 放大失败时回退为不放大，但必须保证 rgb / alpha 尺寸仍然一致
             if alpha is not None and alpha.shape[:2] != rgb.shape[:2]:
@@ -210,7 +214,7 @@ def enhance_frame(frame: np.ndarray, scale: float = 1.0) -> np.ndarray:
         _stats.latency_ms = round(elapsed, 1)
         _stats.frames_processed += 1
         _stats.running = True
-        _stats.device = detect_device()
+        _stats.device = device
 
     return result
 
@@ -227,13 +231,17 @@ class AsyncEnhancer:
         self._in_flight = False
 
     def submit(self, frame: np.ndarray, scale: float, callback: Callable):
-        if self._in_flight:
-            return
-        if frame is None:
+        from app.core.shutdown import is_shutting_down
+
+        if self._in_flight or frame is None or is_shutting_down():
             return
         self._in_flight = True
-        # 拷贝再传：调用方可能在回调前复用 frame 缓冲区
-        snapshot = frame.copy()
+        try:
+            # 拷贝再传：调用方可能在回调前复用 frame 缓冲区
+            snapshot = frame.copy()
+        except Exception:
+            self._in_flight = False
+            raise
         try:
             from app.core.background_worker import run_in_background
         except Exception:
@@ -252,12 +260,19 @@ class AsyncEnhancer:
         def _on_err(_):
             self._in_flight = False
 
-        run_in_background(
-            enhance_frame,
-            args=(snapshot, scale),
-            on_finished=_on_done,
-            on_error=_on_err,
-        )
+        if is_shutting_down():
+            self._in_flight = False
+            return
+        try:
+            run_in_background(
+                enhance_frame,
+                args=(snapshot, scale),
+                on_finished=_on_done,
+                on_error=_on_err,
+            )
+        except Exception:
+            self._in_flight = False
+            raise
 
 
 def get_stats() -> EnhancementStats:
@@ -270,15 +285,39 @@ def get_stats() -> EnhancementStats:
         )
 
 
+def check_backend(require_directml=False):
+    """Exercise the installed model and native provider from the frozen executable."""
+    import platform
+    import sys
+    import numpy as np
+    import onnxruntime as ort
+
+    if (sys.platform == "win32" and platform.machine() == "AMD64"
+            and sys.implementation.name == "cpython" and (3, 11) <= sys.version_info[:2] < (3, 15)):
+        import ctypes
+        capi = Path(ort.__file__).parent / "capi"
+        ctypes.WinDLL(str(capi / "DirectML.dll"))
+        if _DML_PROVIDER not in ort.get_available_providers():
+            raise RuntimeError("Windows x64 安装包缺少 DirectML 执行后端")
+
+    rng = np.random.default_rng(51)
+    frame = rng.integers(0, 256, (768, 1024, 3), dtype=np.uint8)
+    cpu = _ensure_model(_CPU_PROVIDER)
+    if cpu is None:
+        raise RuntimeError("无法载入 CPU 降噪模型")
+    reference = _run_onnx_inference(frame, cpu, _CPU_PROVIDER)
+    if reference.shape != frame.shape or np.array_equal(reference, frame):
+        raise RuntimeError("CPU 降噪模型返回无效图像")
+    if require_directml:
+        result = enhance_frame(frame)
+        if get_stats().device != DeviceType.NPU:
+            raise RuntimeError("降噪模型未在 DirectML 上运行")
+        if result.shape != reference.shape or np.abs(result.astype(np.int16) - reference).max() > 1:
+            raise RuntimeError("DirectML 降噪结果与 CPU 参考值不符")
+
+
 def reset_stats():
     with _lock:
         _stats.latency_ms = 0.0
         _stats.frames_processed = 0
-
-
-# Auto-init
-_DEVICE = detect_device()
-if _DEVICE != DeviceType.NONE:
-    _load_model()
-    with _lock:
-        _stats.device = _DEVICE
+        _stats.running = False

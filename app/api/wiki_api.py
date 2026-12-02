@@ -24,7 +24,7 @@ import re
 from typing import Dict, List, Optional, Tuple
 from urllib.parse import quote
 
-from app.api.client import cached_get, get_session, get_wiki_session
+from app.api.client import cached_get, get_session, get_wiki_session, get_with_fallback
 
 # 摘要/搜索缓存 1 天：同一天体反复双击无需重复联网
 _SUMMARY_TTL = 60 * 60 * 24
@@ -387,31 +387,34 @@ def get_body_wiki_query(obj: dict) -> List[Tuple[str, str]]:
 
 
 def _summary_url(lang: str, title: str) -> str:
-    safe = quote(title.replace(" ", "_"))
+    safe = quote(title.replace(" ", "_"), safe="")
     return f"https://{lang}.wikipedia.org/api/rest_v1/page/summary/{safe}"
 
 
 def _build_ok(data: Dict, lang: str, title: str) -> Optional[Dict]:
-    """从 REST summary JSON 构造规范化结果；缺摘要则返回 None。"""
-    extract = (data.get("extract") or "").strip()
-    if not extract:
+    """从 REST summary JSON 构造规范化结果；缺摘要或消歧义页则返回 None。"""
+    if data.get("type") == "disambiguation":
+        return None
+    extract = data.get("extract")
+    if not isinstance(extract, str) or not extract.strip():
         return None
     image_url = None
-    for key in ("originalimage", "thumbnail"):
+    for key in ("thumbnail", "originalimage"):
         node = data.get(key)
-        if isinstance(node, dict) and node.get("source"):
+        if isinstance(node, dict) and isinstance(node.get("source"), str) and node["source"]:
             image_url = node["source"]
             break
-    cu = data.get("content_urls") or {}
-    page_url = (cu.get("desktop") or {}).get("page") or data.get("page_url") or ""
+    cu = data.get("content_urls")
+    desktop = cu.get("desktop") if isinstance(cu, dict) else None
+    page_url = desktop.get("page") if isinstance(desktop, dict) else None
     return {
         "ok": True,
         "lang": lang,
         "title": data.get("title", title),
-        "extract": extract,
+        "extract": extract.strip(),
         "description": data.get("description", ""),
         "image_url": image_url,
-        "page_url": page_url,
+        "page_url": page_url or data.get("page_url") or "",
     }
 
 
@@ -446,10 +449,14 @@ _WIKI_TIMEOUT = 6
 
 
 def _is_network_error(data) -> bool:
-    return isinstance(data, dict) and data.get("error") in _NETWORK_ERRORS
+    if not isinstance(data, dict):
+        return False
+    code = data.get("code")
+    return (data.get("error") in _NETWORK_ERRORS or
+            isinstance(code, int) and (code in (403, 429) or 500 <= code < 600))
 
 
-def _wiki_search(title_hint: str, lang: str) -> List[str]:
+def _wiki_search(title_hint: str, lang: str) -> Optional[List[str]]:
     """用维基 search API 按原名检索最相关的若干结果标题（最多 3 条）；无结果返回 []。"""
     url = f"https://{lang}.wikipedia.org/w/api.php"
     params = {
@@ -464,10 +471,12 @@ def _wiki_search(title_hint: str, lang: str) -> List[str]:
         session=get_wiki_session(),
     )
     titles: List[str] = []
+    if _is_network_error(data):
+        return None
     if isinstance(data, dict) and isinstance(data.get("query"), dict):
         for r in data["query"].get("search") or []:
-            t = r.get("title")
-            if t:
+            t = r.get("title") if isinstance(r, dict) else None
+            if isinstance(t, str) and t:
                 titles.append(t)
     return titles
 
@@ -537,7 +546,10 @@ def fetch_wiki_summary(obj) -> Dict:
     hint = _search_hint(obj)
     if hint:
         for lang in ("zh", "en"):
-            for t in _wiki_search(hint, lang):
+            titles = _wiki_search(hint, lang)
+            if titles is None:
+                return {"ok": False, "reason": "network", "detail": "；".join(tried)}
+            for t in titles:
                 if not _search_relevant(hint, t):
                     continue
                 data = cached_get(
@@ -559,9 +571,16 @@ def fetch_image_bytes(url: str, timeout: int = 20) -> Optional[bytes]:
     if not url:
         return None
     try:
-        resp = get_wiki_session().get(url, timeout=timeout)
-        if resp.status_code == 200 and resp.content:
-            return resp.content
-    except Exception:
+        limit = 8 * 1024 * 1024
+        with get_with_fallback(url, session=get_wiki_session(), timeout=timeout, stream=True) as resp:
+            if resp.status_code != 200 or int(resp.headers.get("Content-Length", 0)) > limit:
+                return None
+            content = bytearray()
+            for chunk in resp.iter_content(64 * 1024):
+                if len(content) + len(chunk) > limit:
+                    return None
+                content.extend(chunk)
+            return bytes(content) or None
+    except (OSError, ValueError):
         return None
     return None

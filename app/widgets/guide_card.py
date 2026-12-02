@@ -135,12 +135,21 @@ class GuidePanel(QFrame):
                                    color_val=Theme.STAR_GOLD))
 
         rating = data.get("rating", 3)
-        rt_text = f"{'★' * int(rating)}{'☆' * int(5 - rating)}  {data.get('rating_text', '')}"
+        known = data.get("score_known", True)
+        rt_text = data.get("rating_text", "")
+        if known:
+            rt_text = f"{'★' * int(rating)}{'☆' * int(5 - rating)}  {rt_text}"
         rt_color = Theme.STAR_GOLD if rating >= 4 else (Theme.WARNING if rating >= 3 else Theme.TEXT_MUTED)
         title_row.addWidget(_label(rt_text, font=Theme.font(11, bold=True),
                                    color_val=rt_color))
         title_row.addStretch()
         layout.addLayout(title_row)
+
+        if data.get("reference_time"):
+            reference = "观测地参考时刻 " + data["reference_time"]
+            if data.get("weather_source"):
+                reference += " · " + data["weather_source"]
+            layout.addWidget(_label(reference, font=Theme.caption(), color_key="TEXT_MUTED"))
 
         # ═══ 建议 ═══
         advice = _label(data.get("advice", ""), font=Theme.body(),
@@ -153,8 +162,8 @@ class GuidePanel(QFrame):
         idx_row.setSpacing(10)
 
         # 分数大字
-        idx_label = _label(str(idx_value), font=Theme.font(28, bold=True),
-                           color_val=self._idx_color(idx_value))
+        idx_label = _label(str(idx_value) if known else "—", font=Theme.font(28, bold=True),
+                           color_val=self._idx_color(idx_value) if known else Theme.TEXT_MUTED)
         idx_row.addWidget(idx_label)
 
         # 右侧：标签 + 进度条
@@ -179,6 +188,7 @@ class GuidePanel(QFrame):
             }}
         """)
         info_col.addWidget(bar)
+        bar.setVisible(known)
         idx_row.addLayout(info_col)
         idx_row.addStretch()
         layout.addLayout(idx_row)
@@ -209,6 +219,10 @@ class GuidePanel(QFrame):
         div.setStyleSheet(f"background: {Theme.DIVIDER}; border: none;")
         layout.addWidget(div)
 
+        self._goto_message = _label("", font=Theme.caption(), color_key="TEXT_MUTED", wrap=True)
+        self._goto_message.hide()
+        layout.addWidget(self._goto_message)
+
         # ═══ 目标卡片列表 ═══
         for t in data.get("targets", []):
             card = GuideCard(t)
@@ -219,6 +233,10 @@ class GuidePanel(QFrame):
             layout.addWidget(_label("暂无推荐目标", font=Theme.body(),
                                    color_key="TEXT_MUTED"),
                             alignment=Qt.AlignmentFlag.AlignCenter)
+
+    def set_goto_message(self, message):
+        self._goto_message.setText(message)
+        self._goto_message.setVisible(bool(message))
 
     @staticmethod
     def _idx_color(v):

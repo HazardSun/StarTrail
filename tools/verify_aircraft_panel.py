@@ -139,11 +139,12 @@ check("下降" in values["升降率"], f"升降率应识别下降: {values['升�
 
 check(_compass(0) == "北" and _compass(90) == "东" and _compass(275) == "西", "方位换算错误")
 
-# 只有极少字段的航空器也不能空
+# 稀疏记录也应列出机型的查询状态。
 sparse = aircraft_detail_rows({"type": "aircraft", "callsign": "----", "model": "未知"})
-check(sparse == [], f"全是占位值时应返回空列表，实际 {sparse}")
+check(sparse == [("机型", "暂无机型记录")], f"全是占位值时应标明缺少机型，实际 {sparse}")
 sparse2 = aircraft_detail_rows({"type": "aircraft", "callsign": "ABC123"})
-check(len(sparse2) == 1, f"仅有呼号时应有 1 行，实际 {sparse2}")
+check(dict(sparse2) == {"机型": "暂无机型记录", "呼号 / 航班": "ABC123"},
+      f"仅有呼号时应标明缺少机型，实际 {sparse2}")
 
 # ---------------------------------------------------------------- #
 # 3 & 4. 真实面板渲染

@@ -220,6 +220,31 @@ class Theme:
         """
 
     @classmethod
+    def observing_style(cls):
+        return f"""
+            QScrollArea, QTabWidget::pane {{ border: none; }}
+            QTabBar::tab {{ padding: 7px 12px; color: {cls.TEXT_SECONDARY}; background: {cls.BG_SECONDARY};
+                border: none; border-bottom: 2px solid transparent; }}
+            QTabBar::tab:selected {{ color: {cls.TEXT_PRIMARY}; background: {cls.BG_ELEVATED};
+                border-bottom: 2px solid {cls.ACCENT}; }}
+            QLineEdit, QListWidget, QPlainTextEdit, QTableWidget {{
+                background: {cls.BG_SECONDARY}; color: {cls.TEXT_PRIMARY}; border: 1px solid #303a51;
+                border-radius: 5px; padding: 4px; selection-background-color: #384d86;
+            }}
+            QPushButton {{ padding: 5px 9px; color: {cls.TEXT_PRIMARY};
+                border: 1px solid #344058; border-radius: 5px; background: #182238; }}
+            QPushButton:hover {{ background: #233557; border-color: {cls.ACCENT}; }}
+            QPushButton[primaryAction="true"]:enabled {{ background: #334b87; color: white; border-color: #526fae; }}
+            QPushButton[primaryAction="true"]:hover {{ background: #405c9d; }}
+            QListWidget::item:selected, QTableWidget::item:selected {{ background: #354873; color: white; }}
+            QPushButton:focus, QLineEdit:focus, QListWidget:focus, QPlainTextEdit:focus,
+            QTableWidget:focus {{ border: 1px solid {cls.ACCENT}; }}
+            QPushButton:disabled {{ color: {cls.TEXT_MUTED}; background: {cls.BG_SECONDARY}; }}
+            QGroupBox {{ border: 1px solid #2a3449; border-radius: 6px; margin-top: 12px; padding: 8px; }}
+            QGroupBox::title {{ subcontrol-origin: margin; left: 10px; color: {cls.TEXT_SECONDARY}; }}
+        """
+
+    @classmethod
     def nav_button_style(cls, active=False):
         bg = cls.ACCENT if active else "transparent"
         txt = "#FFFFFF" if active else cls.TEXT_SECONDARY

@@ -88,7 +88,7 @@ def run_gl():
     chart.resize(900, 700)
     failures = []
     for label, obj in SAMPLES:
-        chart._selected = obj
+        chart._selected_obj = obj
         chart._hovered = None
         img = QImage(900, 700, QImage.Format_ARGB32)
         real = QPainter(img)

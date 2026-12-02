@@ -375,8 +375,6 @@ class F1InstantiationTest(HeadlessViewTest):
 
     # ── stderr 捕获辅助 ──
     def _run_no_stderr(self, fn):
-        import io
-        import contextlib
         buf = io.StringIO()
         with contextlib.redirect_stderr(buf):
             try:

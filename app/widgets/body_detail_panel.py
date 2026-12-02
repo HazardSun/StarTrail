@@ -20,6 +20,7 @@ from urllib.parse import quote
 
 from PySide6.QtCore import Qt, QByteArray, QTimer
 from PySide6.QtGui import QPixmap, QFont, QCursor
+from shiboken6 import isValid
 from PySide6.QtWidgets import (
     QDialog,
     QWidget,
@@ -35,6 +36,7 @@ from PySide6.QtWidgets import (
 from app.theme import Theme
 from app.core.background_worker import run_in_background
 from app.api.flight_links import fr24_link
+from app.widgets.aircraft_identity import aircraft_model_text, request_aircraft_identity
 
 _TYPE_CN = {
     "sun": "太阳",
@@ -110,12 +112,15 @@ def aircraft_detail_rows(body: dict) -> list:
         if value not in (None, "", "----", "未知"):
             rows.append((label, str(value)))
 
-    put("呼号 / 航班", (b.get("callsign") or "").strip())
-    put("航空公司", b.get("operator") or b.get("airline"))
-    put("机型", b.get("aircraft_model") or b.get("model"))
-    put("机型代码", b.get("aircraft_type"))
+    code = b.get("aircraft_type")
+    model = aircraft_model_text(b)
+    put("机型", "暂无机型名称" if code and model.upper() == code.upper() else model)
+    put("机型代码", code)
+    put("登记来源", b.get("identity_source"))
     put("注册号", b.get("registration"))
-    icao = (b.get("icao") or "").strip()
+    put("呼号 / 航班", (b.get("callsign") or "").strip())
+    put("航空公司", b.get("operator") or b.get("registered_owner") or b.get("airline"))
+    icao = str(b.get("icao") or "").strip()
     put("ICAO24 地址", icao.upper() if icao else "")
     put("出厂年份", b.get("year"))
     put("注册国", b.get("country"))
@@ -154,15 +159,89 @@ def aircraft_detail_rows(body: dict) -> list:
     return rows
 
 
+def body_stat_items(body: dict) -> list:
+    """把天体 hit 字典转成统计卡 ``[(标签, 值), ...]``（GUI-free，便于单测）。
+
+    覆盖高度/方位/赤经赤纬/星等/NORAD/距离；恒星与 DSO 的 ra 单位是度，
+    其余天体（行星/日月/卫星/小天体）是小时，需按类型换算。
+    """
+    items = []
+    b = body or {}
+    t = (b.get("type") or "").lower()
+    if t == "moon":
+        phase = b.get("name") or ""
+        m = re.search(r"[（(]([^（）()]+)[)）]", phase)
+        if m:
+            items.append(("月相", m.group(1)))
+    if b.get("altitude") is not None:
+        try:
+            items.append(("高度", f"{float(b['altitude']):.1f}°"))
+        except (TypeError, ValueError):
+            pass
+    if b.get("azimuth") is not None:
+        try:
+            items.append(("方位", f"{float(b['azimuth']):.1f}°"))
+        except (TypeError, ValueError):
+            pass
+    # 赤经/赤纬：恒星与 DSO 的 ra 是度，其余天体是小时。
+    ra, dec = b.get("ra"), b.get("dec")
+    try:
+        if ra is not None and dec is not None:
+            ra_h = float(ra) / 15.0 if t in ("star", "dso") else float(ra)
+            items.append(("赤经/赤纬", f"{ra_h:.2f}h / {float(dec):+.1f}°"))
+    except (TypeError, ValueError):
+        pass
+    # 星等：2D 星图行星用 magnitude、GL/恒星用 mag，两者都兼容
+    mag = b.get("mag")
+    if mag is None:
+        mag = b.get("magnitude")
+    if mag is not None:
+        try:
+            items.append(("星等", "未知" if b.get("type") == "dso" and float(mag) >= 99
+                          else f"{float(mag):.1f}"))
+        except (TypeError, ValueError):
+            pass
+    if b.get("norad"):
+        items.append(("NORAD", str(b["norad"])))
+    # 距离：卫星用 distance_km、行星/小行星用 distance_au，恒星/DSO 用 dist_ly
+    dist_au = b.get("distance_au")
+    dist_km = b.get("distance_km")
+    if dist_au is not None:
+        try:
+            items.append(("距离", f"{float(dist_au):.2f} AU"))
+        except (TypeError, ValueError):
+            pass
+    elif dist_km is not None:
+        try:
+            km = float(dist_km)
+            items.append(("距离", f"{km:,.0f} km"))
+        except (TypeError, ValueError):
+            pass
+    else:
+        dist_ly = b.get("dist_ly")
+        try:
+            ly = float(dist_ly) if dist_ly is not None else 0.0
+        except (TypeError, ValueError):
+            ly = 0.0
+        if ly > 0:
+            items.append(("距离", f"{ly / 1000:.1f} kly" if ly >= 10000 else f"{ly:.1f} ly"))
+    return items
+
+
 class BodyDetailPanel(QDialog):
     def __init__(self, body: dict, parent=None):
-        super().__init__(parent)
-        self._body = body or {}
+        super().__init__(parent, Qt.WindowType.Dialog | Qt.WindowType.WindowTitleHint
+                         | Qt.WindowType.WindowSystemMenuHint | Qt.WindowType.WindowCloseButtonHint)
+        self._body = dict(body or {})
+        icao = str(self._body.get("icao") or "").strip()
+        needs_identity = (self._is_aircraft() and re.fullmatch(r"[0-9a-fA-F]{6}", icao)
+                          and not (self._body.get("aircraft_model") and self._body.get("aircraft_type")))
+        if needs_identity:
+            self._body["identity_status"] = "loading"
+        self._wiki_key = None
         self._page_url: str = ""
-        self._destroyed = False
         self.setWindowTitle(_display_name(self._body))
         self.setMinimumWidth(380)
-        self.setWindowFlags(self.windowFlags() & ~Qt.WindowType.WindowContextHelpButtonHint)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         self.setStyleSheet(self._dialog_style())
         self._build_ui()
@@ -173,10 +252,9 @@ class BodyDetailPanel(QDialog):
         self._failsafe = QTimer(self)
         self._failsafe.setSingleShot(True)
         self._failsafe.timeout.connect(self._on_timeout_fallback)
-        self._failsafe.start(9000)
-        # on_error 也指向 _on_loaded：若后台任务抛异常（如冻结环境缺模块），
-        # 回调仍能拿到异常对象并渲染本地兜底，而不是永远停在加载态空白。
-        run_in_background(self._load, on_finished=self._on_loaded, on_error=self._on_loaded)
+        self._refresh_wiki()
+        if needs_identity:
+            request_aircraft_identity(icao, self._on_aircraft_identity)
         self._diag("INIT type=%s name=%s" % (self._body.get("type"), self._body.get("name")))
 
     # ------------------------------------------------------------------ #
@@ -232,20 +310,9 @@ class BodyDetailPanel(QDialog):
         )
         pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
-        close_btn = QPushButton("✕")
-        close_btn.setFixedSize(28, 28)
-        close_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        close_btn.setStyleSheet(
-            f"QPushButton {{ color: {Theme.TEXT_MUTED}; background: transparent;"
-            f"border: none; font-size: 14px; }}"
-            f"QPushButton:hover {{ color: {Theme.TEXT_PRIMARY}; }}"
-        )
-        close_btn.clicked.connect(self.close)
-
         header.addWidget(self._title)
         header.addSpacing(8)
         header.addWidget(pill)
-        header.addWidget(close_btn)
         self._root.addLayout(header)
 
         # 本地观测数据
@@ -308,17 +375,15 @@ class BodyDetailPanel(QDialog):
         self._open_btn.clicked.connect(self._open_page)
         self._open_btn.setEnabled(False)
 
-        self._fr24 = fr24_link(self._body) if self._is_aircraft() else None
-        if self._fr24:
-            label, _url = self._fr24
-            self._fr24_btn = QPushButton(label)
+        self._fr24 = None
+        if self._is_aircraft():
+            self._fr24_btn = QPushButton()
             self._fr24_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
             self._fr24_btn.setMinimumHeight(38)
             self._fr24_btn.setStyleSheet(self._btn_style(primary=True))
             self._fr24_btn.clicked.connect(self._open_fr24)
             self._root.addWidget(self._fr24_btn)
-            # 有 FR24 时维基按钮退居次要样式，视觉上区分主次
-            self._open_btn.setStyleSheet(self._btn_style(primary=False))
+            self._update_flight_link()
             self._open_btn.setText("查看机型百科  ›")
         else:
             self._open_btn.setStyleSheet(self._btn_style(primary=True))
@@ -333,6 +398,55 @@ class BodyDetailPanel(QDialog):
 
     def _is_aircraft(self) -> bool:
         return (self._body.get("type") or "").lower() == "aircraft"
+
+    def _update_flight_link(self):
+        self._fr24 = fr24_link(self._body)
+        self._fr24_btn.setVisible(bool(self._fr24))
+        if self._fr24:
+            self._fr24_btn.setText(self._fr24[0])
+        self._open_btn.setStyleSheet(self._btn_style(primary=not self._fr24))
+
+    def _on_aircraft_identity(self, result):
+        if not isValid(self) or not self.isVisible():
+            return
+        self._body.update({k: v for k, v in result.items() if v})
+        old = self._ac_block
+        self._ac_block = self._build_aircraft_block()
+        layout = old.parentWidget().layout()
+        layout.replaceWidget(old, self._ac_block)
+        old.hide()
+        old.deleteLater()
+        self._ac_block.show()
+        self._update_flight_link()
+        self._refresh_wiki()
+
+    def _refresh_wiki(self):
+        if self._is_aircraft():
+            from app.api.wiki_api import get_body_wiki_query
+            term = self._search_term()
+            for widget in (self._open_btn, self._image, self._extract):
+                widget.setVisible(bool(term))
+            if not term:
+                return
+            # 登记补全前后，指向同一机型系列的百科请求只需发送一次。
+            key = tuple(get_body_wiki_query(self._body)) or (term,)
+        else:
+            key = (self.windowTitle(),)
+        if key == self._wiki_key:
+            return
+        self._wiki_key = key
+        self._page_url = ""
+        self._open_btn.setEnabled(False)
+        self._image.setText("正在加载图片…")
+        self._extract.setText("正在获取资料…")
+        self._failsafe.start(9000)
+        body = self._body.copy()
+
+        def finished(result):
+            if self._wiki_key == key:
+                self._on_loaded(result)
+
+        run_in_background(lambda: self._load(body), on_finished=finished, on_error=finished)
 
     def _btn_style(self, primary: bool) -> str:
         if primary:
@@ -392,6 +506,7 @@ class BodyDetailPanel(QDialog):
             lab.setStyleSheet(f"color: {Theme.TEXT_MUTED}; background: transparent;")
             lab.setMinimumWidth(84)
             val = QLabel(value)
+            val.setTextFormat(Qt.TextFormat.PlainText)
             val.setFont(QFont("Microsoft YaHei", 12))
             val.setWordWrap(True)
             val.setStyleSheet(f"color: {Theme.TEXT_PRIMARY}; background: transparent;")
@@ -495,50 +610,7 @@ class BodyDetailPanel(QDialog):
         return card
 
     def _build_stats(self) -> Optional[QWidget]:
-        items = []
-        b = self._body
-        t = (b.get("type") or "").lower()
-        if t == "moon":
-            phase = b.get("name") or ""
-            m = re.search(r"[（(]([^（）()]+)[)）]", phase)
-            if m:
-                items.append(("月相", m.group(1)))
-        if b.get("altitude") is not None:
-            try:
-                items.append(("高度", f"{float(b['altitude']):.1f}°"))
-            except (TypeError, ValueError):
-                pass
-        if b.get("azimuth") is not None:
-            try:
-                items.append(("方位", f"{float(b['azimuth']):.1f}°"))
-            except (TypeError, ValueError):
-                pass
-        # 星等：2D 星图行星用 magnitude、GL/恒星用 mag，两者都兼容
-        mag = b.get("mag")
-        if mag is None:
-            mag = b.get("magnitude")
-        if mag is not None:
-            try:
-                items.append(("星等", f"{float(mag):.1f}"))
-            except (TypeError, ValueError):
-                pass
-        if b.get("norad"):
-            items.append(("NORAD", str(b["norad"])))
-        # 距离：卫星用 distance_km、行星/小行星用 distance_au，两者都兼容
-        dist_au = b.get("distance_au")
-        dist_km = b.get("distance_km")
-        if dist_au is not None:
-            try:
-                items.append(("距离", f"{float(dist_au):.2f} AU"))
-            except (TypeError, ValueError):
-                pass
-        elif dist_km is not None:
-            try:
-                km = float(dist_km)
-                items.append(("距离", f"{km:,.0f} km"))
-            except (TypeError, ValueError):
-                pass
-
+        items = body_stat_items(self._body)
         if not items:
             return None
         row = QHBoxLayout()
@@ -583,14 +655,14 @@ class BodyDetailPanel(QDialog):
     # ------------------------------------------------------------------ #
     # 数据获取（子线程）
     # ------------------------------------------------------------------ #
-    def _load(self) -> Dict:
+    def _load(self, body: dict) -> Dict:
         try:
             from app.api import wiki_api
         except Exception as e:
             self._diag("LOAD_IMPORT_EXC %r" % (e,))
             return {"ok": False, "reason": "error", "detail": str(e)}
         try:
-            res = wiki_api.fetch_wiki_summary(self._body)
+            res = wiki_api.fetch_wiki_summary(body)
         except Exception as e:  # 极端情况下（如冻结环境缺模块）兜底，避免回调静默丢弃
             self._diag("LOAD_EXC %r" % (e,))
             return {"ok": False, "reason": "error", "detail": str(e)}
@@ -605,10 +677,10 @@ class BodyDetailPanel(QDialog):
     # 渲染（主线程）
     # ------------------------------------------------------------------ #
     def _on_loaded(self, res: Dict):
-        try:
-            self._failsafe.stop()
-        except Exception:
-            pass
+        # The background lookup can finish after the dialog or its parent is closed.
+        if not isValid(self):
+            return
+        self._failsafe.stop()
         self._diag(
             "ON_LOADED ok=%s reason=%s"
             % (
@@ -616,22 +688,15 @@ class BodyDetailPanel(QDialog):
                 (res.get("reason") if isinstance(res, dict) else type(res).__name__),
             )
         )
-        # 后台线程回来时对话框可能已随父窗口析构（WA_DeleteOnClose），
-        # 此时任何属性访问都会抛 RuntimeError，必须整体保护。
-        try:
-            self._render(res)
-        except RuntimeError:
-            return
+        self._render(res)
 
     def _on_timeout_fallback(self):
         """后台回调在超时窗口内未触发的兜底：渲染本地数据 + 提示，避免永久空白。"""
         self._diag("TIMEOUT_FALLBACK")
-        if self._destroyed or not self.isVisible():
-            return
         self._render({"ok": False, "reason": "timeout", "detail": "资料获取超时"})
 
     def _render(self, res: Dict):
-        if self._destroyed or not self.isVisible():
+        if not self.isVisible():
             return
         is_aircraft = self._is_aircraft()
         if not isinstance(res, dict) or not res.get("ok"):
@@ -640,7 +705,7 @@ class BodyDetailPanel(QDialog):
                 # 航空器主内容是上方的实时飞行数据，维基只是「机型」补充资料，
                 # 拿不到时不应显示成「没有内容」。
                 if reason == "unsupported":
-                    tail = "该机的机型信息尚未回传（ADS-B 需要几秒补全），暂无机型百科资料。"
+                    tail = "暂无该机型的百科简介。"
                 elif reason in ("network", "timeout"):
                     tail = "机型百科资料获取超时或网络不可达。"
                 else:
@@ -719,8 +784,10 @@ class BodyDetailPanel(QDialog):
         else:
             self._image.setText("（暂无图片）")
 
-        self._open_btn.setEnabled(bool(self._page_url))
-        if not self._page_url:
+        if self._page_url:
+            self._open_btn.setText("在维基百科阅读完整条目  ›")
+            self._open_btn.setEnabled(True)
+        else:
             self._open_btn.setText("在维基百科搜索  ›")
             self._open_btn.setEnabled(True)
 
@@ -733,21 +800,22 @@ class BodyDetailPanel(QDialog):
         if self._is_aircraft():
             for key in ("aircraft_model", "model", "aircraft_type"):
                 v = (self._body.get(key) or "").strip()
-                if v and v != "未知":
+                if v and v.upper() not in {"未知", "UNKNOWN", "N/A", "----", "ZZZZ"}:
                     return v
+            return ""
         return self._title.text()
 
     def _open_page(self):
         url = self._page_url
         if not url:
+            term = self._search_term()
+            if not term:
+                return
             url = (
                 "https://www.wikipedia.org/w/index.php?search="
-                + quote(self._search_term())
+                + quote(term)
                 + "&title=Special:Search"
             )
         if url:
             webbrowser.open(url)
 
-    def closeEvent(self, event):
-        self._destroyed = True
-        super().closeEvent(event)

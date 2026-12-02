@@ -25,10 +25,13 @@ import sys
 import time
 import threading
 from typing import Any, Dict, Optional
+from urllib.parse import parse_qsl, urlencode, urlsplit
 
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
+from app import __version__
+from app.core.shutdown import is_shutting_down, wait_for_shutdown
 
 
 # --------------------------------------------------------------------------- #
@@ -41,7 +44,23 @@ _SESSION_LOCK = threading.Lock()
 # 维基百科等「失败应立即放弃」的查询专用、无重试 Session（见 get_wiki_session）。
 _WIKI_SESSION: Optional[requests.Session] = None
 
-_USER_AGENT = "StarTrail/1.1 (+https://github.com/HazardSun/StarTrail)"
+_USER_AGENT = f"StarTrail/{__version__} (+https://github.com/HazardSun/StarTrail)"
+
+
+class _ShutdownRetry(Retry):
+    """Wake backoff (including Retry-After) when the window closes."""
+
+    def sleep(self, response=None):
+        delay = self.get_retry_after(response) if self.respect_retry_after_header and response else 0
+        if wait_for_shutdown(delay or self.get_backoff_time()):
+            raise requests.RequestException("Application shutting down")
+
+
+class _ShutdownAdapter(HTTPAdapter):
+    def send(self, request, **kwargs):
+        if is_shutting_down():
+            raise requests.RequestException("Application shutting down")
+        return super().send(request, **kwargs)
 
 
 def get_session() -> requests.Session:
@@ -51,14 +70,14 @@ def get_session() -> requests.Session:
         with _SESSION_LOCK:
             if _SESSION is None:
                 s = requests.Session()
-                retry = Retry(
+                retry = _ShutdownRetry(
                     total=2,
                     backoff_factor=0.5,
                     status_forcelist=[500, 502, 503, 504],
                     allowed_methods=["GET"],
                     raise_on_status=False,
                 )
-                adapter = HTTPAdapter(
+                adapter = _ShutdownAdapter(
                     max_retries=retry,
                     pool_connections=4,
                     pool_maxsize=10,
@@ -76,20 +95,15 @@ def get_session() -> requests.Session:
 
 def close_session() -> None:
     """关闭底层连接池（退出时调用，释放 socket / ssl 资源）。"""
-    global _SESSION, _WIKI_SESSION
+    global _SESSION, _WIKI_SESSION, _DIRECT_SESSION
     with _SESSION_LOCK:
-        if _SESSION is not None:
-            try:
-                _SESSION.close()
-            except Exception:
-                pass
-            _SESSION = None
-        if _WIKI_SESSION is not None:
-            try:
-                _WIKI_SESSION.close()
-            except Exception:
-                pass
-            _WIKI_SESSION = None
+        for session in (_SESSION, _WIKI_SESSION, _DIRECT_SESSION):
+            if session is not None:
+                try:
+                    session.close()
+                except Exception:
+                    pass
+        _SESSION = _WIKI_SESSION = _DIRECT_SESSION = None
 
 
 atexit.register(close_session)
@@ -122,7 +136,7 @@ def _detect_proxy() -> Dict[str, str]:
         with _PROXY_LOCK:
             if _PROXY is None:
                 _PROXY = _load_system_proxies()
-                _diag_log(f"DETECTED_PROXY={_PROXY!r}")
+                _diag_log(f"DETECTED_PROXY protocols={sorted(_PROXY)}")
     return _PROXY or {}
 
 
@@ -140,14 +154,14 @@ def get_direct_session() -> requests.Session:
         with _SESSION_LOCK:
             if _DIRECT_SESSION is None:
                 s = requests.Session()
-                retry = Retry(
+                retry = _ShutdownRetry(
                     total=2,
                     backoff_factor=0.5,
                     status_forcelist=[500, 502, 503, 504],
                     allowed_methods=["GET"],
                     raise_on_status=False,
                 )
-                adapter = HTTPAdapter(max_retries=retry, pool_connections=4, pool_maxsize=10)
+                adapter = _ShutdownAdapter(max_retries=retry, pool_connections=4, pool_maxsize=10)
                 s.mount("https://", adapter)
                 s.mount("http://", adapter)
                 s.headers.update({"User-Agent": _USER_AGENT, "Accept": "application/json"})
@@ -161,16 +175,15 @@ def get_direct_session() -> requests.Session:
 # --------------------------------------------------------------------------- #
 
 _CACHE_MAX = 256
-_CACHE: "collections.OrderedDict[str, tuple]" = collections.OrderedDict()
+_CACHE = collections.OrderedDict()
 _CACHE_LOCK = threading.Lock()
 
 
-def _cache_key(url: str, params: Optional[Dict[str, Any]]) -> str:
-    if not params:
-        return url
-    # 排序保证参数顺序不影响缓存命中；值统一转字符串避免 list/dict 不可哈希
-    qs = "&".join(f"{k}={v}" for k, v in sorted(params.items(), key=lambda kv: str(kv[0])))
-    return f"{url}?{qs}"
+def _cache_key(url, params, headers):
+    # 百科查询可包含 & 或 =；按 HTTP 查询编码后再比较。
+    query = urlencode(sorted((params or {}).items()), doseq=True)
+    request_headers = tuple(sorted((k.lower(), v) for k, v in (headers or {}).items()))
+    return url, query, request_headers
 
 
 def clear_cache() -> None:
@@ -205,6 +218,7 @@ _PLAIN_HTTP_ALLOWLIST = (
 _SECRET_PARAM_KEYS = frozenset({
     "api_key", "apikey", "appid", "app_id", "key", "token", "access_token",
     "auth", "authorization", "secret", "client_secret", "password", "passwd",
+    "x_api_key", "proxy_authorization", "cookie",
 })
 
 
@@ -235,8 +249,11 @@ def _may_fallback_http(
     if not isinstance(url, str) or not url.lower().startswith("https://"):
         return False
     try:
-        host = url.split("://", 1)[1].split("/", 1)[0].split("@")[-1].split(":")[0].lower()
-    except Exception:
+        parts = urlsplit(url)
+        host = parts.hostname or ""
+        if parts.username is not None or _contains_secret(dict(parse_qsl(parts.query)), None):
+            return False
+    except ValueError:
         return False
     if not any(host == d or host.endswith("." + d) for d in _PLAIN_HTTP_ALLOWLIST):
         return False
@@ -252,7 +269,9 @@ def _ensure_proxy_scheme(value: str, default_scheme: str) -> str:
     value = (value or "").strip().rstrip("/")
     if not value:
         return ""
-    if value.startswith(("http://", "https://", "socks5://", "socks4://", "socks://")):
+    if value.startswith("socks://"):
+        return "socks5h://" + value[len("socks://"):]
+    if value.startswith(("http://", "https://", "socks5://", "socks5h://", "socks4://", "socks4a://")):
         return value
     return f"{default_scheme}://{value}"
 
@@ -263,21 +282,28 @@ def _merge_proxy_string(proxies: Dict[str, str], server: str) -> None:
     if not server:
         return
     if "=" in server:
+        socks_url = ""
         for part in server.split(";"):
             if "=" not in part:
                 continue
             scheme, addr = part.split("=", 1)
             scheme = scheme.strip().lower()
             if scheme in ("http", "https"):
-                proxies[scheme] = _ensure_proxy_scheme(addr, scheme)
+                url = _ensure_proxy_scheme(addr, "http")
+                if url:
+                    proxies[scheme] = url
             elif scheme.startswith("socks"):
-                url = _ensure_proxy_scheme(addr, "socks5")
-                proxies["http"] = url
-                proxies["https"] = url
+                url = _ensure_proxy_scheme(addr, "socks5h")
+                if url:
+                    socks_url = url
+        if socks_url:
+            proxies.setdefault("http", socks_url)
+            proxies.setdefault("https", socks_url)
     else:
         url = _ensure_proxy_scheme(server, "http")
-        proxies["http"] = url
-        proxies["https"] = url
+        if url:
+            proxies["http"] = url
+            proxies["https"] = url
 
 
 def _load_system_proxies() -> Dict[str, str]:
@@ -298,15 +324,21 @@ def _load_system_proxies() -> Dict[str, str]:
     # 1) 标准库权威解析（Windows 注册表 + 环境变量）
     try:
         import urllib.request
+        socks_url = ""
         for k, v in urllib.request.getproxies().items():
             if not v:
                 continue
             if k in ("http", "https"):
-                proxies[k] = _ensure_proxy_scheme(v, k)
+                url = _ensure_proxy_scheme(v, "http")
+                if url:
+                    proxies[k] = url
             elif k.startswith("socks"):
-                url = _ensure_proxy_scheme(v, "socks5")
-                proxies["http"] = url
-                proxies["https"] = url
+                url = _ensure_proxy_scheme(v, "socks5h")
+                if url:
+                    socks_url = url
+        if socks_url:
+            proxies.setdefault("http", socks_url)
+            proxies.setdefault("https", socks_url)
     except Exception:
         pass
 
@@ -338,10 +370,14 @@ def _load_system_proxies() -> Dict[str, str]:
     if sys.platform.startswith("win"):
         try:
             import socket
-            for port in (7890, 7891, 7892, 7893, 10808, 10809, 1087, 1080):
+            for port, scheme in (
+                (7890, "http"), (7892, "http"), (7893, "http"),
+                (10809, "http"), (1087, "http"),
+                (7891, "socks5h"), (10808, "socks5h"), (1080, "socks5h"),
+            ):
                 try:
                     with socket.create_connection(("127.0.0.1", port), timeout=0.3):
-                        url = f"http://127.0.0.1:{port}"
+                        url = f"{scheme}://127.0.0.1:{port}"
                         return {"http": url, "https": url}
                 except Exception:
                     continue
@@ -379,7 +415,7 @@ def get_wiki_session() -> requests.Session:
         with _SESSION_LOCK:
             if _WIKI_SESSION is None:
                 s = requests.Session()
-                adapter = HTTPAdapter(
+                adapter = _ShutdownAdapter(
                     max_retries=Retry(total=0),
                     pool_connections=2,
                     pool_maxsize=4,
@@ -390,7 +426,7 @@ def get_wiki_session() -> requests.Session:
                 # 由我们显式接管代理（不依赖 trust_env），便于代理失效时回退直连
                 s.trust_env = False
                 _apply_proxy(s)
-                _diag_log(f"WIKI_SESSION proxies={dict(s.proxies)!r}")
+                _diag_log(f"WIKI_SESSION protocols={sorted(s.proxies)}")
                 _WIKI_SESSION = s
     return _WIKI_SESSION
 
@@ -408,26 +444,60 @@ def _do_get(sess: requests.Session, url: str, params, timeout: int, headers) -> 
     return {"error": "http_error", "code": resp.status_code}
 
 
+def _timed_get(sess: requests.Session, url: str, params, timeout: int, headers) -> Any:
+    """``_do_get`` + 成功请求的延迟统计。
+
+    旧实现只在异常分支调用 ``_report_latency(-1)``，成功 GET 从不记录，
+    HUD 的 LATENCY 因此要么是 ---、要么只剩失败样本（显示 timeout）。
+    """
+    t0 = time.perf_counter()
+    data = _do_get(sess, url, params, timeout, headers)
+    _report_latency((time.perf_counter() - t0) * 1000.0)
+    return data
+
+
+def _has_proxies(sess) -> bool:
+    sess_proxies = getattr(sess, "proxies", None)
+    return isinstance(sess_proxies, dict) and bool(sess_proxies)
+
+
+def get_with_fallback(url: str, *, session: Optional[requests.Session] = None, **kwargs):
+    """Issue GET with automatic direct fallback if a configured proxy fails."""
+    sess = session or get_session()
+    try:
+        return sess.get(url, **kwargs)
+    except (requests.exceptions.RequestException, ValueError):
+        if not _has_proxies(sess):
+            raise
+        return get_direct_session().get(url, **kwargs)
+
+
 def _fallback_direct(url: str, params, timeout: int, headers, had_proxy: bool) -> Dict:
     """代理失效时回退一次纯直连。本来就没代理则直接报原错误。"""
     if not had_proxy:
+        _report_latency(-1)
         return {"error": "connection_error"}
-    _diag_log(f"PROXY_FAIL fallback_direct url={url[:70]}")
+    _diag_log("PROXY_FAIL fallback_direct")
     try:
-        return _do_get(get_direct_session(), url, params, timeout, headers)
+        return _timed_get(get_direct_session(), url, params, timeout, headers)
     except requests.exceptions.SSLError:
         if _may_fallback_http(url, params, headers):
             try:
-                return _do_get(get_direct_session(), url.replace("https://", "http://"),
-                               params, timeout, headers)
+                return _timed_get(get_direct_session(), url.replace("https://", "http://"),
+                                  params, timeout, headers)
             except Exception:
+                _report_latency(-1)
                 return {"error": "ssl_error"}
+        _report_latency(-1)
         return {"error": "ssl_error"}
     except requests.exceptions.Timeout:
+        _report_latency(-1)
         return {"error": "timeout"}
     except requests.exceptions.ConnectionError:
+        _report_latency(-1)
         return {"error": "connection_error"}
     except Exception:
+        _report_latency(-1)
         return {"error": "unknown"}
 
 
@@ -437,34 +507,44 @@ def _request_get(url, params, timeout, headers, session) -> Any:
     返回解析后的数据 dict，或带 ``error`` 的错误 dict。
     """
     sess = session or get_session()
-    sess_proxies = getattr(sess, "proxies", None) or {}
-    had_proxy = bool(sess_proxies)
+    sess_proxies = getattr(sess, "proxies", None)
+    had_proxy = isinstance(sess_proxies, dict) and bool(sess_proxies)
     try:
-        return _do_get(sess, url, params, timeout, headers)
+        return _timed_get(sess, url, params, timeout, headers)
     except requests.exceptions.SSLError:
         if not _may_fallback_http(url, params, headers):
             _report_latency(-1)
             return {"error": "ssl_error"}
         try:
-            return _do_get(get_session(), url.replace("https://", "http://"), params, timeout, headers)
+            return _timed_get(sess, url.replace("https://", "http://"),
+                              params, timeout, headers)
         except requests.exceptions.SSLError:
             _report_latency(-1)
             return {"error": "ssl_error"}
         except (requests.exceptions.Timeout, requests.exceptions.ConnectionError):
             return _fallback_direct(url, params, timeout, headers, had_proxy)
+        except ValueError:
+            if had_proxy:
+                return _fallback_direct(url, params, timeout, headers, had_proxy)
+            _report_latency(-1)
+            return {"error": "unknown"}
         except Exception:
             _report_latency(-1)
             return {"error": "unknown"}
     except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
-        _report_latency(-1)
-        if "wikipedia.org" in url:
-            _diag_log(f"WIKI_CONN_FAIL proxies={dict(sess_proxies)!r}")
+        if "wikipedia.org" in url and isinstance(sess_proxies, dict):
+            _diag_log(f"WIKI_CONN_FAIL protocols={sorted(sess_proxies)}")
         if isinstance(e, requests.exceptions.Timeout):
             if had_proxy:
                 return _fallback_direct(url, params, timeout, headers, had_proxy)
+            _report_latency(-1)
             return {"error": "timeout"}
-        # ConnectionError
         return _fallback_direct(url, params, timeout, headers, had_proxy)
+    except ValueError:
+        if had_proxy:
+            return _fallback_direct(url, params, timeout, headers, had_proxy)
+        _report_latency(-1)
+        return {"error": "unknown"}
     except Exception:
         _report_latency(-1)
         return {"error": "unknown"}
@@ -495,13 +575,11 @@ def cached_get(
     内部已具备容错：**检测到系统代理但代理失效（如 VPN 关闭后残留的死代理）
     时，会自动回退一次纯直连**，避免「系统里有个死代理 → 所有请求全挂」。
     """
-    key = _cache_key(url, params)
-    now = time.time()
-
     if use_cache and ttl > 0:
+        key = _cache_key(url, params, headers)
         with _CACHE_LOCK:
             hit = _CACHE.get(key)
-            if hit is not None and (now - hit[1]) < ttl:
+            if hit is not None and (time.monotonic() - hit[1]) < ttl:
                 _CACHE.move_to_end(key)
                 return hit[0]
 
@@ -511,11 +589,22 @@ def cached_get(
         return data
     if use_cache and ttl > 0:
         with _CACHE_LOCK:
-            _CACHE[key] = (data, now)
+            _CACHE[key] = (data, time.monotonic())
             _CACHE.move_to_end(key)
             while len(_CACHE) > _CACHE_MAX:
                 _CACHE.popitem(last=False)
     return data
+
+
+def _parse_json_response(resp):
+    if resp.status_code == 200:
+        try:
+            return resp.json()
+        except ValueError:
+            return {"error": "invalid_json"}
+    if resp.status_code == 401:
+        return {"error": "invalid_key", "code": 401}
+    return {"error": "http_error", "code": resp.status_code}
 
 
 def post_json(
@@ -529,38 +618,34 @@ def post_json(
     带代理失效→直连回退。
     """
     sess = get_session()
-    had_proxy = bool(getattr(sess, "proxies", None))
+    had_proxy = _has_proxies(sess)
     t0 = time.perf_counter()
     try:
         resp = sess.post(url, json=json_body, timeout=timeout, headers=headers)
-        elapsed = (time.perf_counter() - t0) * 1000.0
-        _report_latency(elapsed)
-        if resp.status_code == 200:
-            try:
-                return resp.json()
-            except ValueError:
-                return {"error": "invalid_json"}
-        if resp.status_code == 401:
-            return {"error": "invalid_key", "code": 401}
-        return {"error": "http_error", "code": resp.status_code}
-    except requests.exceptions.Timeout:
-        _report_latency(-1)
-        return {"error": "timeout"}
-    except requests.exceptions.ConnectionError:
-        _report_latency(-1)
+        _report_latency((time.perf_counter() - t0) * 1000.0)
+        return _parse_json_response(resp)
+    except (requests.exceptions.Timeout, requests.exceptions.ConnectionError, ValueError) as exc:
+        if isinstance(exc, ValueError) and not had_proxy:
+            _report_latency(-1)
+            return {"error": "unknown"}
         if had_proxy:
+            t1 = time.perf_counter()
             try:
                 resp = get_direct_session().post(url, json=json_body, timeout=timeout, headers=headers)
-                if resp.status_code == 200:
-                    try:
-                        return resp.json()
-                    except ValueError:
-                        return {"error": "invalid_json"}
-                if resp.status_code == 401:
-                    return {"error": "invalid_key", "code": 401}
-                return {"error": "http_error", "code": resp.status_code}
-            except Exception:
+                _report_latency((time.perf_counter() - t1) * 1000.0)
+                return _parse_json_response(resp)
+            except requests.exceptions.Timeout:
+                _report_latency(-1)
+                return {"error": "timeout"}
+            except requests.exceptions.ConnectionError:
+                _report_latency(-1)
                 return {"error": "connection_error"}
+            except Exception:
+                _report_latency(-1)
+                return {"error": "unknown"}
+        _report_latency(-1)
+        if isinstance(exc, requests.exceptions.Timeout):
+            return {"error": "timeout"}
         return {"error": "connection_error"}
     except Exception:
         _report_latency(-1)
@@ -601,9 +686,9 @@ def run_net_diag() -> None:
         logp = os.path.join(d, "net_diag.log")
         lines = ["=== StarTrail 网络自诊 ===", f"frozen={getattr(sys, 'frozen', False)}"]
         proxy = _detect_proxy()
-        lines.append(f"DETECTED_PROXY={proxy!r}")
+        lines.append(f"DETECTED_PROXY protocols={sorted(proxy)}")
         for k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
-            lines.append(f"ENV {k}={os.environ.get(k)}")
+            lines.append(f"ENV {k}={'set' if os.environ.get(k) else 'unset'}")
         # 纯本地检查：SSL 模块是否可用（不依赖联网，沙箱/离线也能验证根因）
         try:
             import ssl as _ssl_mod
@@ -621,10 +706,12 @@ def run_net_diag() -> None:
         ]
         for name, url, px in cases:
             try:
-                r = _req.get(url, proxies=px, timeout=8, headers={"User-Agent": _USER_AGENT})
+                with _req.Session() as session:
+                    session.trust_env = False
+                    r = session.get(url, proxies=px, timeout=8, headers={"User-Agent": _USER_AGENT})
                 lines.append(f"{name}: HTTP {r.status_code} (len={len(r.content)})")
             except Exception as e:  # noqa: BLE001
-                lines.append(f"{name}: EXC {type(e).__name__}: {str(e)[:200]}")
+                lines.append(f"{name}: EXC {type(e).__name__}")
         with open(logp, "w", encoding="utf-8") as f:
             f.write("\n".join(lines) + "\n")
     except Exception as e:  # noqa: BLE001

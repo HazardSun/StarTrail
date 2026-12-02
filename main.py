@@ -3,6 +3,106 @@ import sys
 import os
 import traceback
 
+if __name__ == "__main__" and sys.argv[1:] in (
+    ["--check-enhancement-backend"], ["--check-enhancement-directml"]
+):
+    try:
+        from app.api.npu_enhancer import check_backend
+        check_backend(require_directml=sys.argv[1] == "--check-enhancement-directml")
+    except Exception:
+        if sys.stderr:
+            traceback.print_exc()
+        sys.exit(1)
+    sys.exit(0)
+
+if __name__ == "__main__" and sys.argv[1:] == ["--check-observing-backend"]:
+    from datetime import datetime, timezone
+    from tempfile import TemporaryDirectory
+    try:
+        with TemporaryDirectory() as profile:
+            for name in ("HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA"):
+                os.environ[name] = profile
+            os.environ["QT_QPA_PLATFORM"] = "offscreen"
+            from PySide6.QtWidgets import QApplication
+            from app.api import specialty
+            from app.api.observing_catalog import get_catalog, target_position
+            from app.api.observing_plan import plan_night
+            from app.api.observing_sites import ObservingSite
+            from app.views.observing_view import ObservingView
+            qt = QApplication([])
+            view = ObservingView()
+            view.catalog = view.finder.catalog = get_catalog()
+            view.search.setText("NGC 224")
+            view._search()
+            view._add_target()
+            target, = view.planner.targets
+            when = datetime(2026, 11, 23, 12, tzinfo=timezone.utc)
+            site = ObservingSite("格林尼治", 51.48, 0, 45, "Europe/London")
+            night, = plan_night(site, when.date(), [target], [])
+            ceres = view.catalog.search("Ceres")[0]
+            ready = (target["id"] == "M031" and any(night.geometric)
+                     and target_position(ceres, when) is not None
+                     and len(specialty.terrain(when)[3]) == 4)
+            view.close()
+            specialty.sky._eph.close()
+    except Exception as exc:
+        if sys.stderr is not None:
+            print(exc, file=sys.stderr)
+        ready = False
+    sys.exit(0 if ready else 1)
+
+# This check exercises the frozen native projection without opening Settings,
+# reading the user's configuration, contacting a service, or requesting access.
+if __name__ == "__main__" and sys.argv[1:] == ["--check-location-backend"]:
+    try:
+        from winrt.windows.devices.geolocation import Geolocator, PositionSource
+        from winrt.windows.foundation import AsyncStatus
+
+        ready = (callable(Geolocator.request_access_async)
+                 and callable(Geolocator.get_geoposition_async)
+                 and PositionSource.SATELLITE.name == "SATELLITE"
+                 and AsyncStatus.COMPLETED.name == "COMPLETED")
+    except Exception as exc:
+        if sys.stderr is not None:
+            print(exc, file=sys.stderr)
+        ready = False
+    sys.exit(0 if ready else 1)
+
+
+# Validate the packaged native image and WCS stack without opening any device.
+if __name__ == "__main__" and sys.argv[1:] == ["--check-equipment-backend"]:
+    try:
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        import cv2
+        import numpy as np
+        from astropy.io import fits
+        from astropy.coordinates import TETE
+        from astropy.utils import iers
+
+        with TemporaryDirectory() as profile:
+            for name in ("HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA"):
+                os.environ[name] = profile
+            from app.api.observing_image import open_solved_image
+            header = fits.Header({"CTYPE1": "DEC--TAN", "CTYPE2": "RA---TAN",
+                                  "CRVAL1": 20., "CRVAL2": 80., "CRPIX1": 4., "CRPIX2": 6.,
+                                  "CDELT1": .01, "CDELT2": -.01})
+            path = Path(profile) / "latitude-first.fits"
+            fits.writeto(path, np.zeros((11, 7), dtype=np.uint8), header)
+            image = open_solved_image(path)
+            mark, = image.marks([("target", 80., 20.)])
+            coordinates_ok = (np.allclose(image.center, (80., 20.))
+                              and np.allclose(image.sky_at(.5, .5), (80., 20.))
+                              and np.allclose(mark[1:], (3., 5.)))
+        matrix = np.eye(2, dtype=np.float32)
+        ok = coordinates_ok and np.allclose(cv2.gemm(matrix, matrix, 1, None, 0), matrix)
+    except Exception as exc:
+        if sys.stderr is not None:
+            print(exc, file=sys.stderr)
+        ok = False
+    sys.exit(0 if ok else 1)
+
+
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 # ---------------------------------------------------------------------------
@@ -99,9 +199,10 @@ from app.theme import Theme
 
 
 def main():
+    from app import __version__
     app = QApplication(sys.argv)
     app.setApplicationName("星迹 StarTrail")
-    app.setApplicationVersion("1.2.0")
+    app.setApplicationVersion(__version__)
     app.setStyle("Fusion")
 
     _install_crash_handler()

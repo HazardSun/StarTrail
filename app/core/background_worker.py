@@ -1,11 +1,18 @@
 import threading
+import time
 import traceback
 
-from PySide6.QtCore import QObject, Signal, Slot, QRunnable, QThreadPool, Qt
+from PySide6.QtCore import QObject, Signal, Slot, QRunnable, QThread, QThreadPool, Qt
 from PySide6.QtWidgets import QApplication
+from app.core.shutdown import is_shutting_down
 
-# Use at most 2 background threads to avoid oversubscribing the NPU/GPU
-QThreadPool.globalInstance().setMaxThreadCount(2)
+# Overlap independent I/O while keeping separate scene and selection workers.
+QThreadPool.globalInstance().setMaxThreadCount(max(2, min(6, QThread.idealThreadCount() - 1)))
+_SCENE_POOL = QThreadPool()
+_SCENE_POOL.setMaxThreadCount(2)
+# A clicked aircraft should not queue behind weather, TLE or encyclopedia downloads.
+_IDENTITY_POOL = QThreadPool()
+_IDENTITY_POOL.setMaxThreadCount(2)
 
 # 强引用所有活跃的 _Relay，防止其在 run_in_background 返回后被 Python GC 回收
 # （否则 C++ 对象被销毁、QueuedConnection 信号丢失，后台任务回调永不触发）。
@@ -26,9 +33,13 @@ class _Relay(QObject):
 
     def __init__(self, on_finished, on_error):
         app = QApplication.instance()
-        super().__init__(app if app else None)
+        super().__init__(app if app and app.thread() == QThread.currentThread() else None)
         self._on_finished = on_finished
         self._on_error = on_error
+
+    def cancel(self):
+        self._on_finished = None
+        self._on_error = None
 
     @Slot(object)
     def _dispatch(self, payload):
@@ -37,7 +48,6 @@ class _Relay(QObject):
         # 的状态位永远得不到清理（例如 NPU 增强会永久停摆）。
         try:
             # 退出流程中不触碰可能已销毁的 Qt 对象，避免崩溃
-            from app.core.shutdown import is_shutting_down
             if is_shutting_down():
                 return
             try:
@@ -78,6 +88,8 @@ class _Task(QRunnable):
         self._signals = signals
 
     def run(self):
+        if is_shutting_down():
+            return
         try:
             result = self._target(*self._args, **self._kwargs)
             try:
@@ -91,32 +103,44 @@ class _Task(QRunnable):
                 pass
 
 
-def run_in_background(target, on_finished=None, on_error=None, args=None, kwargs=None):
-    """Run `target(*args, **kwargs)` in a background thread via QThreadPool.
-
-    用户回调 ``on_finished`` / ``on_error`` 会通过常驻主线程的 ``_Relay`` 在主线程执行，
-    避免在子线程中直接操作 GUI 控件。调用方写法保持不变。
-    """
-    # 退出流程中不再派发新任务：此时事件循环即将停止，QueuedConnection 的
-    # 回调不会再被投递，relay 会永久滞留在 _ALIVE 中造成泄漏。
-    try:
-        from app.core.shutdown import is_shutting_down
-        if is_shutting_down():
-            return
-    except Exception:
-        pass
+def _submit(pool, target, on_finished=None, on_error=None, args=None, kwargs=None):
+    if is_shutting_down():
+        return
 
     signals = _TaskSignals()
     relay = _Relay(on_finished, on_error)
-    # 生命周期与 relay 绑定：relay 销毁时自动清理 signals
     signals.setParent(relay)
-    # 强引用，防止 run_in_background 返回后 relay 被 GC 回收导致信号丢失
+    app = QApplication.instance()
+    if app is not None and relay.thread() != app.thread():
+        # Jobs submitted by a pool thread still deliver their callbacks on the GUI
+        # event loop. Move the relay together with its child before starting work.
+        relay.moveToThread(app.thread())
     with _ALIVE_LOCK:
         _ALIVE.add(relay)
 
     task = _Task(target, args or (), kwargs or {}, signals)
     signals.finished.connect(relay._dispatch, Qt.ConnectionType.QueuedConnection)
-    QThreadPool.globalInstance().start(task)
+    try:
+        pool.start(task)
+    except Exception:
+        with _ALIVE_LOCK:
+            _ALIVE.discard(relay)
+        relay.deleteLater()
+        raise
+
+
+def run_in_background(target, on_finished=None, on_error=None, args=None, kwargs=None):
+    """Run `target(*args, **kwargs)` in the shared network/general pool."""
+    _submit(QThreadPool.globalInstance(), target, on_finished, on_error, args, kwargs)
+
+
+def run_scene_background(target, on_finished=None, on_error=None, args=None, kwargs=None):
+    """Run a scene computation in a dedicated pool so network tasks cannot starve it."""
+    _submit(_SCENE_POOL, target, on_finished, on_error, args, kwargs)
+
+
+def run_identity_background(target, on_finished=None, on_error=None, args=None):
+    _submit(_IDENTITY_POOL, target, on_finished, on_error, args)
 
 
 def cancel_all(timeout_ms: int = 1500):
@@ -124,22 +148,25 @@ def cancel_all(timeout_ms: int = 1500):
 
     退出前调用，避免线程池里残留回调 emit 到已销毁的 Qt 对象。
 
-    等待被切成若干小片，一旦线程池提前跑完就立即返回，避免关闭窗口时固定卡住
-    整整数秒（此前是一次性 ``waitForDone(3000)``，即便任务早就结束也照等）。
-    ``_dispatch`` 已有 ``is_shutting_down`` 守卫，因此这里不需要等到绝对干净。
+    所有线程池共享同一个截止时间，排队任务的回调与界面引用一起释放。
     """
-    pool = QThreadPool.globalInstance()
-    try:
-        pool.clear()
-    except Exception:
-        pass
-    slice_ms = 100
-    waited = 0
-    while waited < timeout_ms:
-        if pool.waitForDone(slice_ms):
-            return True
-        waited += slice_ms
-    # 超时后同步清理强引用集合，避免残留 relay 拖着回调对象不放
+    pools = (QThreadPool.globalInstance(), _SCENE_POOL, _IDENTITY_POOL)
+    for pool in pools:
+        try:
+            pool.clear()
+        except Exception:
+            pass
+    deadline = time.monotonic() + max(0, timeout_ms) / 1000
+    done = all(pool.waitForDone(max(0, int((deadline - time.monotonic()) * 1000)))
+               for pool in pools)
+    # clear() 移除的排队任务不会发 finished；已投递的回调也不应再持有视图。
     with _ALIVE_LOCK:
+        relays = tuple(_ALIVE)
         _ALIVE.clear()
-    return False
+    for relay in relays:
+        relay.cancel()
+        if done:
+            relay.deleteLater()
+        # 超时后仍在执行的 worker 需要 relay 的子信号对象。Qt 应用或其后的
+        # _dispatch 会负责释放它，此处只解除对界面的引用。
+    return done

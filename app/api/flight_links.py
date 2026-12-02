@@ -24,17 +24,17 @@ ICAO_TO_IATA = {
     "CHH": "HU", "CXA": "MF", "DKH": "HO", "CUA": "KN", "TBA": "TV",
     "GCR": "GS", "KNA": "KY", "RLH": "DR", "UEA": "EU", "EPA": "NS",
     "HXA": "G5", "CQN": "OQ", "CDG": "SC", "CQH": "9C", "CYZ": "CF",
-    "CKK": "CK", "JDL": "JD", "LKE": "LT", "CBJ": "8L", "CSH": "FM",
-    "CYN": "8C", "GDC": "ZH",
+    "CKK": "CK", "JDL": "JG", "LKE": "8L", "CBJ": "JD", "CSH": "FM",
+    "CYN": "8C", "GDC": "CN",
     # —— 中国港澳台 ——
     "CPA": "CX", "HDA": "KA", "CRK": "HX", "HKE": "UO", "GBA": "HB",
-    "CAL": "CI", "EVA": "BR", "TTW": "AE", "SJX": "IT", "AMU": "NX",
+    "CAL": "CI", "EVA": "BR", "TTW": "IT", "SJX": "JX", "AMU": "NX",
     # —— 亚太 ——
     "JAL": "JL", "ANA": "NH", "KAL": "KE", "AAR": "OZ", "SIA": "SQ",
     "MAS": "MH", "GIA": "GA", "THA": "TG", "AIQ": "FD", "HVN": "VN",
-    "PAL": "PR", "QFA": "QF", "ANZ": "NZ", "JST": "JQ", "SLK": "TR",
+    "PAL": "PR", "QFA": "QF", "ANZ": "NZ", "JST": "JQ", "TGW": "TR",
     "AXM": "AK", "IGO": "6E", "AIC": "AI", "ALK": "UL", "BBC": "BG",
-    "MNA": "IT", "FJI": "FJ",
+    "FJI": "FJ",
     # —— 欧洲 ——
     "BAW": "BA", "AFR": "AF", "DLH": "LH", "KLM": "KL", "SAS": "SK",
     "FIN": "AY", "IBE": "IB", "AZA": "AZ", "AUA": "OS", "SWR": "LX",
@@ -43,10 +43,10 @@ ICAO_TO_IATA = {
     "NAX": "DY", "TRA": "HV", "BEL": "SN", "EXS": "LS", "CLH": "CL",
     "AEE": "A3", "TAR": "TU", "AFL": "SU", "SBI": "S7", "UTA": "UT",
     # —— 中东 / 非洲 ——
-    "UAE": "EK", "QTR": "QR", "ETD": "EY", "THY": "TK", "GWL": "GF",
+    "UAE": "EK", "QTR": "QR", "ETD": "EY", "THY": "TK", "GFA": "GF",
     "MSR": "MS", "RJA": "RJ", "SVA": "SV", "ELY": "LY", "IRA": "IR",
     "KAC": "KU", "OMA": "WY", "ETH": "ET", "KQA": "KQ", "SAA": "SA",
-    "DAH": "AH", "RAM": "AT", "UZB": "HY", "AZQ": "J2",
+    "DAH": "AH", "RAM": "AT", "UZB": "HY", "AHY": "J2",
     # —— 美洲 ——
     "AAL": "AA", "UAL": "UA", "DAL": "DL", "SWA": "WN", "JBU": "B6",
     "ASA": "AS", "NKS": "NK", "FFT": "F9", "HAL": "HA", "ACA": "AC",

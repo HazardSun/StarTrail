@@ -15,21 +15,23 @@ from __future__ import annotations
 import threading
 import traceback
 
-from PySide6.QtCore import QTimer
-
-_SHUTTING_DOWN = False
-_LOCK = threading.Lock()
+_SHUTTING_DOWN = threading.Event()
 
 
 def set_shutting_down(value: bool = True) -> None:
-    global _SHUTTING_DOWN
-    with _LOCK:
-        _SHUTTING_DOWN = value
+    if value:
+        _SHUTTING_DOWN.set()
+    else:
+        _SHUTTING_DOWN.clear()
 
 
 def is_shutting_down() -> bool:
-    with _LOCK:
-        return _SHUTTING_DOWN
+    return _SHUTTING_DOWN.is_set()
+
+
+def wait_for_shutdown(timeout: float) -> bool:
+    """Allow a pending retry to wake as soon as the application closes."""
+    return _SHUTTING_DOWN.wait(timeout)
 
 
 def safe_single_shot(ms: int, fn) -> None:
@@ -57,6 +59,7 @@ def safe_single_shot(ms: int, fn) -> None:
             traceback.print_exc()
 
     try:
+        from PySide6.QtCore import QTimer
         QTimer.singleShot(ms, _wrapped)
     except Exception:
         traceback.print_exc()

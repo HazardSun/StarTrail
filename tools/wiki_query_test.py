@@ -39,13 +39,18 @@ CASES = [
     ({"type": "aircraft", "name": "CCA123"}, []),
 ]
 
-ok = True
-for body, expected in CASES:
-    got = w.get_body_wiki_query(body)
-    status = "OK " if got == expected else "FAIL"
-    if got != expected:
-        ok = False
-    print(f"{status} {body.get('type'):9} {body.get('name'):18} -> {got}")
+def main():
+    ok = True
+    for body, expected in CASES:
+        got = w.get_body_wiki_query(body)
+        status = "OK " if got == expected else "FAIL"
+        if got != expected:
+            ok = False
+        print(f"{status} {body.get('type'):9} {body.get('name'):18} -> {got}")
 
-print("\nALL PASS" if ok else "\nSOME FAILED")
-sys.exit(0 if ok else 1)
+    print("\nALL PASS" if ok else "\nSOME FAILED")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

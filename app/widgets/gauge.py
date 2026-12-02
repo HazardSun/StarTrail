@@ -19,9 +19,10 @@ class StargazingIndexGauge(QFrame):
         stroke_width: 环形粗细（默认 10）
     """
 
-    def __init__(self, value: int = 0, size: int = 120, stroke_width: int = 10, parent=None):
+    def __init__(self, value: int | None = 0, size: int = 120, stroke_width: int = 10, parent=None):
         super().__init__(parent)
-        self._value = max(0, min(100, int(value)))
+        self._has_value = value is not None
+        self._value = max(0, min(100, int(value or 0)))
         self._size = size
         self._stroke = stroke_width
         self.setFixedSize(size, size)
@@ -29,25 +30,30 @@ class StargazingIndexGauge(QFrame):
 
     def setValue(self, v: int):
         self._value = max(0, min(100, int(v)))
+        self._has_value = True
         self.update()
 
     def _level_color(self):
         """根据分数返回颜色。"""
-        if self._value >= 75:
+        if not self._has_value:
+            return QColor(Theme.TEXT_MUTED)
+        if self._value >= 80:
             return QColor(Theme.SG_EXCELLENT)   # 绿 — 优秀
-        elif self._value >= 50:
+        elif self._value >= 60:
             return QColor(Theme.SG_GOOD)         # 黄绿 — 良好
-        elif self._value >= 25:
+        elif self._value >= 40:
             return QColor(Theme.SG_FAIR)          # 橙 — 一般
         else:
             return QColor(Theme.SG_POOR)          # 红 — 差
 
     def _level_label(self):
-        if self._value >= 75:
+        if not self._has_value:
+            return "等待天气"
+        if self._value >= 80:
             return "优秀"
-        elif self._value >= 50:
+        elif self._value >= 60:
             return "良好"
-        elif self._value >= 25:
+        elif self._value >= 40:
             return "一般"
         else:
             return "较差"
@@ -94,7 +100,7 @@ class StargazingIndexGauge(QFrame):
         font_big = QFont(Theme.FONT_FAMILY, 28, QFont.Weight.Bold)
         painter.setFont(font_big)
         painter.setPen(QColor(Theme.TEXT_PRIMARY))
-        text = str(self._value)
+        text = str(self._value) if self._has_value else "—"
         r_text = painter.fontMetrics().horizontalAdvance(text)
         painter.drawText(cx - r_text // 2, cy + 10, text)
 

@@ -1,7 +1,7 @@
 import math
 
 from PySide6.QtWidgets import QWidget, QLabel, QVBoxLayout, QFrame, QSizePolicy
-from PySide6.QtCore import Qt, QTimer, QRectF
+from PySide6.QtCore import Qt, QTimer, QRectF, QEvent
 from PySide6.QtGui import QPainter, QColor, QPen, QBrush, QFont
 
 from app.theme import Theme
@@ -12,14 +12,14 @@ class LoadingOverlay(QWidget):
         super().__init__(parent)
         self._text = text
         self._angle = 0
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self._rotate)
+        self._timer.setSingleShot(False)
         self.setVisible(False)
 
         if parent:
             self.setGeometry(parent.rect())
-
-        self._timer = QTimer(self)
-        self._timer.timeout.connect(self._rotate)
-        self._timer.setSingleShot(False)
+            parent.installEventFilter(self)
 
     def _rotate(self):
         self._angle = (self._angle + 6) % 360
@@ -62,6 +62,16 @@ class LoadingOverlay(QWidget):
                          Qt.AlignmentFlag.AlignCenter, self._text)
 
         painter.end()
+
+    def eventFilter(self, obj, event):
+        if obj is self.parent() and event.type() == QEvent.Type.Resize:
+            self.setGeometry(obj.rect())
+        return super().eventFilter(obj, event)
+
+    def hideEvent(self, event):
+        if hasattr(self, "_timer"):
+            self._timer.stop()
+        super().hideEvent(event)
 
     def hide(self):
         self._timer.stop()

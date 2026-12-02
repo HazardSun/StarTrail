@@ -52,27 +52,30 @@ void main() {
 
 SKYBOX_VERTEX_SHADER = """
 #version 330 core
-layout(location = 0) in vec3 aPos;
-out vec3 vTexCoord;
-uniform mat4 uProjection;
-uniform mat4 uView;
+// 全屏三角形：不再用立方体天空盒。立方体在部分视角下会因近裁剪面
+// 与 gl_Position.xyww 的裁剪组合留下整块黑色三角形（视角旋转 30°/120° 等
+// 角度必现）。全屏三角形保证任何视角都铺满视口，方向由逆 VP 矩阵还原。
+layout(location = 0) in vec2 aPos;
+out vec3 vDir;
+uniform mat4 uInvViewProj;
 
 void main() {
-    vec4 pos = uProjection * uView * vec4(aPos, 1.0);
-    gl_Position = pos.xyww;
-    vTexCoord = aPos;
+    gl_Position = vec4(aPos, 1.0, 1.0);
+    vec4 world = uInvViewProj * vec4(aPos, 1.0, 1.0);
+    vDir = world.xyz / world.w;
 }
 """
 
 SKYBOX_FRAGMENT_SHADER = """
 #version 330 core
-in vec3 vTexCoord;
+in vec3 vDir;
 out vec4 FragColor;
 
 uniform vec3 uSkyColor;
 uniform vec3 uHorizonColor;
 uniform float uMilkyWayAlpha;
 uniform float uSunAltitude;
+uniform vec3 uSunDir;
 
 vec3 hash33(vec3 p) {
     p = fract(p * vec3(443.8975, 397.2973, 491.1871));
@@ -84,53 +87,71 @@ float galaxy_noise(vec3 p) {
     vec3 i = floor(p);
     vec3 f = fract(p);
     f = f * f * (3.0 - 2.0 * f);
-    float n = dot(i, vec3(1.0, 57.0, 113.0));
-    vec4 d = vec4(
-        hash33(i + vec3(0,0,0)).x,
-        hash33(i + vec3(1,0,0)).x,
-        hash33(i + vec3(0,1,0)).x,
-        hash33(i + vec3(0,0,1)).x
-    );
-    return mix(mix(d.x, d.y, f.x), mix(d.z, d.w, f.x), f.y);
+    float c000 = hash33(i + vec3(0.0, 0.0, 0.0)).x;
+    float c100 = hash33(i + vec3(1.0, 0.0, 0.0)).x;
+    float c010 = hash33(i + vec3(0.0, 1.0, 0.0)).x;
+    float c110 = hash33(i + vec3(1.0, 1.0, 0.0)).x;
+    float c001 = hash33(i + vec3(0.0, 0.0, 1.0)).x;
+    float c101 = hash33(i + vec3(1.0, 0.0, 1.0)).x;
+    float c011 = hash33(i + vec3(0.0, 1.0, 1.0)).x;
+    float c111 = hash33(i + vec3(1.0, 1.0, 1.0)).x;
+    float x00 = mix(c000, c100, f.x);
+    float x10 = mix(c010, c110, f.x);
+    float x01 = mix(c001, c101, f.x);
+    float x11 = mix(c011, c111, f.x);
+    return mix(mix(x00, x10, f.y), mix(x01, x11, f.y), f.z);
 }
 
 float galaxy_density(vec3 dir) {
-    float theta = atan(dir.z, dir.x);
-    float phi = asin(clamp(dir.y, -1.0, 1.0));
-    float galactic_lat = abs(phi);
-    float galactic_lon = theta;
+    // Tilt the galactic band ~63 deg relative to the horizon so it spans across the sky.
+    vec3 gdir = vec3(
+        dir.x * 0.455 + dir.y * 0.890,
+        -dir.x * 0.890 + dir.y * 0.455,
+        dir.z
+    );
+    float galactic_lat = abs(asin(clamp(gdir.y, -1.0, 1.0)));
+    float galactic_lon = atan(gdir.z, gdir.x);
 
     float disk = exp(-galactic_lat * 18.0) * (0.6 + 0.4 * sin(galactic_lon * 2.0 + 0.5));
-    float bulge = exp(-galactic_lat * 8.0) * exp(-pow(abs(galactic_lon - 3.14) * 0.3, 2.0)) * 0.5;
+    float bulge = exp(-galactic_lat * 8.0) * (0.5 + 0.5 * cos(galactic_lon)) * 0.5;
     float dust = galaxy_noise(dir * 4.0) * 0.15;
     float detail = galaxy_noise(dir * 32.0) * 0.05;
-    float bands = abs(sin(galactic_lat * 40.0 + galactic_lon * 3.0)) * 0.08;
-    float milky = disk + bulge + dust + detail + bands;
+    float bands = abs(sin(galactic_lat * 40.0 + sin(galactic_lon * 3.0))) * 0.08;
+    float milky = (disk + bulge) * (0.7 + dust + detail + bands);
     return pow(clamp(milky, 0.0, 1.0), 0.7);
 }
 
-vec3 atmospheric_color(float alt_deg) {
-    float a = clamp((alt_deg + 5.0) / 95.0, 0.0, 1.0);
-    vec3 night = vec3(0.01, 0.01, 0.03);
-    vec3 twilight = vec3(0.15, 0.08, 0.20);
-    vec3 day = vec3(0.15, 0.25, 0.55);
-    vec3 col = mix(night, twilight, smoothstep(0.0, 0.1, a));
-    col = mix(col, day, smoothstep(0.1, 0.3, a));
+vec3 atmospheric_color(float sun_alt, float view_alt) {
+    // 昼夜必须由太阳高度决定。旧实现按视线高度插值，天顶永远落在 day
+    // 区间，导致夜里整片天空呈亮蓝色。view_alt 只用于地平线方向的微亮。
+    float day = smoothstep(-6.0, 8.0, sun_alt);
+    float twi = smoothstep(-18.0, -6.0, sun_alt) * (1.0 - day);
+    vec3 night = vec3(0.001, 0.0015, 0.004);
+    vec3 twilight = vec3(0.022, 0.016, 0.052);
+    vec3 dayc = vec3(0.15, 0.25, 0.55);
+    vec3 col = mix(night, twilight, twi);
+    col = mix(col, dayc, day);
+    float horizon = exp(-abs(view_alt) * 0.05) * 0.35;
+    col += mix(vec3(0.008, 0.011, 0.025),
+               vec3(0.05, 0.035, 0.07), twi) * horizon;
     return col;
 }
 
 void main() {
-    vec3 dir = normalize(vTexCoord);
+    vec3 dir = normalize(vDir);
     float alt = asin(clamp(dir.y, -1.0, 1.0));
     float alt_deg = degrees(alt);
 
-    vec3 base = atmospheric_color(alt_deg + uSunAltitude * 0.3);
+    vec3 base = atmospheric_color(uSunAltitude, alt_deg);
 
-    float sun_angle = degrees(acos(dot(dir, normalize(vec3(0.0, 1.0, -1.0)))));
+    float sun_len = length(uSunDir);
+    vec3 sun_dir = sun_len > 1e-5 ? (uSunDir / sun_len) : vec3(0.0, -1.0, 0.0);
+    float sun_angle = degrees(acos(clamp(dot(dir, sun_dir), -1.0, 1.0)));
     float horizon_glow = exp(-sun_angle * 0.05) * max(0.0, uSunAltitude + 5.0) * 0.005;
     base += vec3(1.0, 0.6, 0.2) * horizon_glow;
 
-    float milky = galaxy_density(dir) * uMilkyWayAlpha;
+    float night_mw = 1.0 - smoothstep(-16.0, -6.0, uSunAltitude);
+    float milky = galaxy_density(dir) * uMilkyWayAlpha * night_mw;
     vec3 milky_color = vec3(0.7, 0.6, 0.5) * milky;
     base += milky_color;
 

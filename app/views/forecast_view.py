@@ -1,9 +1,13 @@
 from datetime import datetime
+from html import escape
+import time
+import traceback
 
-from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel,
-                               QFrame, QScrollArea, QSizePolicy)
+from PySide6.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout, QLabel,
+                               QFrame, QScrollArea, QSizePolicy, QTabWidget)
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QFontMetrics
+from shiboken6 import isValid
 from app.core.shutdown import safe_single_shot
 
 from app.theme import Theme
@@ -12,9 +16,11 @@ from app.widgets.glass_card import GlassCard
 from app.widgets.ui_kit import MetricBar
 from app.widgets.gauge import StargazingIndexGauge
 from app.api.weather_api import (get_weather, get_forecast, calc_stargazing_index,
-                                 check_precipitation, wind_direction, get_air_pollution)
+                                 check_precipitation, wind_direction, get_air_pollution,
+                                 get_open_meteo_weather, cloud_cover, weather_number,
+                                 current_precipitation_probability)
 from app.api.astronomy_api import sky
-from app.api.location_api import get_full_address
+from app.core.time_utils import site_now
 
 SCORE_RULES = [
     ("云量", "≤30% 不扣 → 30-60% 扣≤25 → 60-90% 扣≤55 → ≥90% 扣≤70（且强制不建议观星）", "云量是决定性因素，权重最高，阴天过重直接判不可观星"),
@@ -44,32 +50,44 @@ BREAKDOWN_MAX = {
 }
 
 
+def _weather_key():
+    """缓存键：坐标或密钥变化后，旧地点的天气/空气质量必须立即失效。"""
+    return (round(float(config.latitude), 4), round(float(config.longitude), 4),
+            getattr(config, "utc_offset_minutes", None),
+            str(config.api_keys.get("openweather", "")), site_now().date())
+
+
+def _tonight_reference(dt=None):
+    """评分与月相参考时刻：白天取观测点 22:00，深夜取当前时刻。"""
+    dt = dt or site_now()
+    if 5 <= dt.hour < 22:
+        return dt.replace(hour=22, minute=0, second=0, microsecond=0)
+    return dt
+
+
 class ForecastView(QWidget):
     def __init__(self):
         super().__init__()
         self.setObjectName("view")
 
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setStyleSheet(Theme.scroll_style())
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-
-        content = QWidget()
-        content.setStyleSheet(f"background: {Theme.BG_PRIMARY};")
-        self.main_layout = QVBoxLayout(content)
-        self.main_layout.setContentsMargins(28, 24, 28, 24)
-        self.main_layout.setSpacing(20)
-
-        scroll.setWidget(content)
-
         view_layout = QVBoxLayout(self)
-        view_layout.setContentsMargins(0, 0, 0, 0)
-        view_layout.addWidget(scroll)
+        view_layout.setContentsMargins(24, 18, 20, 12)
+        view_layout.setSpacing(12)
+        view_layout.addWidget(self._build_header())
+        self.tabs = QTabWidget()
+        self.tabs.setAccessibleName("观星预报栏目")
+        self.tabs.setUsesScrollButtons(True)
+        view_layout.addWidget(self.tabs)
+        self.main_layout = self._add_tab("观测概况")
+        self._cloud_page = self._add_tab("云图")
+        self._glow_page = self._add_tab("朝霞晚霞")
+        self._score_page = self._add_tab("评分明细")
+        self._cloud_widget = self._glow_widget = None
+        self._score_rows = None
+        self._breakpoints = []
 
-        self._build_header()
         self._build_score_card()
-        self._build_score_rules()
-        self._build_score_breakdown()
+        self._build_hourly_card()
         self._build_conditions()
         self._build_precip_card()
         self._build_sun_moon_card()
@@ -77,9 +95,79 @@ class ForecastView(QWidget):
         self._build_pro_forecast()
 
         self._weather_cache = None
+        self._forecast_cache = None
+        self._aqi_cache = None
+        self._env_cache = None
+        self._weather_cache_key = None
+        self._forecast_cache_key = None
+        self._aqi_cache_key = None
         self._weather_cache_time = 0
+        self._weather_inflight = None
+        self._weather_retry = False
+        self._astro_inflight = None
+        self._hourly_inflight = None
+        self._pro_request = None
+        self._window_key = None
+        self._window = None
+        self._display_key = None
+        self._queued_refresh = None
+        self._last_refresh = 0
+        self._date_timer = QTimer(self)
+        self._date_timer.setInterval(60000)
+        self._date_timer.timeout.connect(self._check_date)
+        QApplication.instance().applicationStateChanged.connect(self._on_app_state)
+        self.tabs.currentChanged.connect(self._activate_tab)
 
-        self.main_layout.addStretch()
+    def _add_tab(self, title):
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setStyleSheet(Theme.scroll_style())
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        content = QWidget()
+        content.setObjectName("forecastPage")
+        content.setStyleSheet(f"QWidget#forecastPage {{ background: {Theme.BG_PRIMARY}; }}")
+        layout = QVBoxLayout(content)
+        layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+        layout.setContentsMargins(4, 12, 8, 12)
+        layout.setSpacing(16)
+        scroll.setWidget(content)
+        self.tabs.addTab(scroll, title)
+        return layout
+
+    @property
+    def cloud_map(self):
+        if self._cloud_widget is None:
+            from app.widgets.cloud_map import CloudMapCard
+            self._cloud_widget = CloudMapCard()
+            self._cloud_page.addWidget(self._cloud_widget)
+        return self._cloud_widget
+
+    @property
+    def glow_card(self):
+        if self._glow_widget is None:
+            from app.widgets.glow_card import GlowCard
+            self._glow_widget = GlowCard()
+            self._glow_page.addWidget(self._glow_widget)
+        return self._glow_widget
+
+    def _ensure_score_details(self):
+        if self._score_rows is None:
+            self._build_score_breakdown()
+            self._build_score_rules()
+            self._update_breakdown(self._breakpoints)
+
+    @property
+    def _breakdown_widgets(self):
+        self._ensure_score_details()
+        return self._score_rows
+
+    def _activate_tab(self, index):
+        if index == 3:
+            self._ensure_score_details()
+        elif self.isVisible() and index == 1:
+            self.cloud_map.refresh()
+        elif self.isVisible() and index == 2:
+            self.glow_card.refresh()
 
     def _build_header(self):
         header = QFrame()
@@ -91,7 +179,7 @@ class ForecastView(QWidget):
         title.setFont(Theme.h1())
         title.setStyleSheet(f"color: {Theme.TEXT_PRIMARY};")
 
-        subtitle = QLabel("结合天气、月相、光污染，智能评估今晚观星条件")
+        subtitle = QLabel("查看当前观星条件、未来夜间窗口和降水预报")
         subtitle.setFont(Theme.body())
         subtitle.setStyleSheet(f"color: {Theme.TEXT_SECONDARY};")
 
@@ -102,17 +190,17 @@ class ForecastView(QWidget):
         header_layout.addWidget(title)
         header_layout.addWidget(subtitle)
         header_layout.addWidget(self.location_detail)
-        self.main_layout.addWidget(header)
+        return header
 
     def _build_score_card(self):
         card = GlassCard()
-        card.set_title("🌟 观星适宜度")
+        card.set_title("🌟 当前观星适宜度")
 
         # ── 圆形仪表盘居中（已包含分数 + 等级文字）──
         gauge_row = QHBoxLayout()
         gauge_row.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
-        self.gauge = StargazingIndexGauge(value=0, size=140, stroke_width=12)
+        self.gauge = StargazingIndexGauge(value=None, size=140, stroke_width=12)
         gauge_row.addWidget(self.gauge)
 
         card.content_layout().addLayout(gauge_row)
@@ -142,7 +230,7 @@ class ForecastView(QWidget):
         html = "<div style='line-height:1.6'>"
         for factor, rule, note in SCORE_RULES:
             html += f"<b style='color:{Theme.TEXT_PRIMARY}'>{factor}</b><br>"
-            html += f"<span style='color:{Theme.TEXT_SECONDARY};font-size:11px'>{rule}</span><br>"
+            html += f"<span style='color:{Theme.TEXT_SECONDARY};font-size:11px'>{escape(rule)}</span><br>"
             html += f"<span style='color:{Theme.TEXT_MUTED};font-size:10px'>{note}</span><br><br>"
         html += "</div>"
         label = QLabel(html)
@@ -150,7 +238,105 @@ class ForecastView(QWidget):
         label.setOpenExternalLinks(False)
         label.setStyleSheet("background:transparent;")
         card.content_layout().addWidget(label)
+        self._score_page.addWidget(card)
+
+    def _build_hourly_card(self):
+        """逐小时观星窗口（E8）+ 本地光污染等级（E9）。
+
+        数据源 Open-Meteo（免密钥），**不受 OWM Key 缺失影响**——这是本卡片
+        能在"无 Key"时仍然可用的关键。太阳/月亮高度由 astronomy_api 注入。
+        """
+        card = GlassCard()
+        card.set_title("🕐 逐小时观星窗口")
+        self.hourly_label = QLabel("加载中…")
+        self.hourly_label.setWordWrap(True)
+        self.hourly_label.setStyleSheet("background:transparent;")
+        card.content_layout().addWidget(self.hourly_label)
         self.main_layout.addWidget(card)
+        self.hourly_card = card
+
+    def _update_hourly(self):
+        """后台拉取逐小时指数与光污染等级，回主线程渲染。"""
+        if not isValid(self):
+            return
+        key = (_weather_key(), config.light_pollution)
+        if self._hourly_inflight and self._hourly_inflight[0] == key:
+            return
+        request = (key, object())
+        self._hourly_inflight = request
+        self.hourly_label.setText("正在获取逐小时预报…")
+        from app.core.background_worker import run_in_background
+        from app.api.stargazing_forecast import (
+            build_hourly_index, LightPollutionSampler, bortle_mag_penalty)
+        lat, lon = config.latitude, config.longitude
+
+        def _fetch():
+            lp = LightPollutionSampler.sample(lat, lon)
+
+            return (build_hourly_index(lat, lon,
+                                       hours=36, bortle=lp["bortle"],
+                                       use_ephemeris=True),
+                    lp)
+
+        def _on_done(result):
+            if not isValid(self) or self._hourly_inflight is not request:
+                return
+            self._hourly_inflight = None
+            if (_weather_key(), config.light_pollution) != key:
+                if self.isVisible():
+                    safe_single_shot(0, self._update_hourly)
+                return
+            try:
+                idx, lp = result
+            except Exception:
+                return
+            if not idx:
+                self.hourly_label.setText(
+                    "逐小时预报暂不可用（Open-Meteo 无响应）。")
+                return
+            lines = []
+            if lp["bortle"] is None:
+                lines.append(f"光污染按设置「{lp['label']}」评分。<br>")
+            else:
+                lines.append(
+                    f"夜光栅格估算：<b>Bortle {lp['bortle']}</b> · {lp['label']} · "
+                    f"SQM≈{lp['sqm']} mag/arcsec²<br>"
+                    f"肉眼可见星等上限约 <b>{bortle_mag_penalty(lp['bortle'])}</b> 等<br>")
+            # 只列夜间时段（白天没有观星意义），最多 12 行防止卡片过长
+            night = [o for o in idx if o.get("is_night")]
+            if not night:
+                lines.append("预报时段内，太阳始终高于或等于地平线下 6°。")
+            else:
+                best = [o for o in night if o.get("best")]
+                if best:
+                    bs = best[0]
+                    lines.append(
+                        f"⭐ <b>最佳窗口：{bs['time']:%m-%d %H:%M}</b>"
+                        f"（指数 {bs['score']}）<br>")
+                lines.append("<div style='font-family:monospace;font-size:11px'>")
+                for o in night[:12]:
+                    if o["score"] is None:
+                        lines.append(f"{o['time']:%m-%d %H:%M}  云量缺测，暂无评分<br>")
+                        continue
+                    bar_len = int(round(o["score"] / 6.25))  # 0-100 → 0-16
+                    bar = "█" * bar_len + "░" * (16 - bar_len)
+                    cloud = o.get("cloud")
+                    cloud_s = f"{cloud:.0f}%" if isinstance(cloud, (int, float)) else "--"
+                    tag = " ⭐" if o.get("best") else ""
+                    lines.append(f"{o['time']:%m-%d %H:%M}  {bar} {o['score']:3d}"
+                                 f"  云{cloud_s:>5}{tag}<br>")
+                lines.append("</div>")
+            self.hourly_label.setText("".join(lines))
+
+        def _on_error(err):
+            if not isValid(self) or self._hourly_inflight is not request:
+                return
+            self._hourly_inflight = None
+            if (_weather_key(), config.light_pollution) != key:
+                return
+            self.hourly_label.setText(f"逐小时预报获取失败：{err}")
+
+        run_in_background(_fetch, on_finished=_on_done, on_error=_on_error)
 
     def _build_precip_card(self):
         card = GlassCard()
@@ -159,6 +345,10 @@ class ForecastView(QWidget):
         row = QHBoxLayout()
         row.setSpacing(8)
 
+        self._precip_source = QLabel("")
+        self._precip_source.setFont(Theme.caption())
+        self._precip_source.setStyleSheet(f"color: {Theme.TEXT_SECONDARY};")
+        card.content_layout().addWidget(self._precip_source)
         self._precip_labels = {}
         for label, hours, icon in [("2小时", 2, "⏳"), ("8小时", 8, "🌤"), ("12小时", 12, "☁️"), ("24小时", 24, "🌦")]:
             frame = QFrame()
@@ -175,6 +365,7 @@ class ForecastView(QWidget):
             fl.addWidget(title)
 
             val = QLabel("--")
+            val.setWordWrap(True)
             val.setFont(Theme.font(12, bold=True))
             val.setStyleSheet(f"color: {Theme.TEXT_SECONDARY}; background: transparent;")
             val.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -292,7 +483,7 @@ class ForecastView(QWidget):
         card = GlassCard()
         card.set_title("📉 今日扣分明细")
 
-        self._breakdown_widgets = {}
+        self._score_rows = {}
         # 使用统一因子列表遍历，新增 4 项与算法自动同步，不再硬编码 6 项。
         for factor in BREAKDOWN_FACTORS:
             row = QHBoxLayout()
@@ -324,18 +515,21 @@ class ForecastView(QWidget):
             deduct.setAlignment(Qt.AlignmentFlag.AlignRight)
             row.addWidget(deduct)
 
-            self._breakdown_widgets[factor] = {
+            self._score_rows[factor] = {
                 "val": val, "bar": bar, "deduct": deduct
             }
 
             card.content_layout().addLayout(row)
 
-        self.main_layout.addWidget(card)
+        self._score_page.addWidget(card)
 
     def _update_breakdown(self, breakpoints):
+        self._breakpoints = breakpoints
+        if self._score_rows is None:
+            return
         # 使用统一因子列表遍历，新增 4 项自动同步。
         for factor in BREAKDOWN_FACTORS:
-            w = self._breakdown_widgets.get(factor)
+            w = self._score_rows.get(factor)
             if not w:
                 continue
 
@@ -396,8 +590,12 @@ class ForecastView(QWidget):
         self._weather_icon.setStyleSheet("background: transparent;")
         card.content_layout().addWidget(self._weather_icon)
 
+        self.weather_source = QLabel("")
+        self.weather_source.setFont(Theme.caption())
+        self.weather_source.setStyleSheet(f"color: {Theme.TEXT_SECONDARY};")
+        card.content_layout().addWidget(self.weather_source)
         self.condition_labels = {}
-        for label in ["天气状况", "温度", "体感温度", "气压", "湿度", "云量", "能见度", "风向", "风速"]:
+        for label in ["天气状况", "温度", "体感温度", "气压", "湿度", "云量", "能见度", "风向", "风速", "PM2.5"]:
             val_label = QLabel("--")
             val_label.setFont(Theme.body())
             val_label.setStyleSheet(f"color: {Theme.TEXT_SECONDARY}; background: transparent;")
@@ -459,88 +657,196 @@ class ForecastView(QWidget):
         pro_layout.addWidget(self.pro_info)
 
         self.main_layout.addWidget(self.pro_section)
-        self.pro_section.setVisible(config.is_pro)
+        if not config.is_pro:
+            self.pro_section.hide()
+
+    def _check_date(self, foreground=False):
+        # Use wall time so a sleeping PC does not leave a pre-sleep observation
+        # on screen. Slow refresh follows the chart's 10-minute normal cadence.
+        age = time.time() - self._last_refresh
+        interval = 300 if config.pro_settings.get("auto_refresh") else 600
+        if self._weather_retry:
+            interval = 0 if foreground else 60
+        if self._display_key != (_weather_key(), config.light_pollution) or not 0 <= age < interval:
+            self.on_show()
+        else:
+            self._activate_tab(self.tabs.currentIndex())
+
+    def _on_app_state(self, state):
+        if state == Qt.ApplicationState.ApplicationActive and self.isVisible() and self._display_key:
+            self._check_date(foreground=True)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._date_timer.start()
+
+    def hideEvent(self, event):
+        self._date_timer.stop()
+        if self._queued_refresh is not None:
+            self._queued_refresh = None
+            self._last_refresh = float("-inf")
+        super().hideEvent(event)
 
     def on_show(self):
-        self.location_detail.setText(f"📍 {config.city_name}")
-        safe_single_shot(0, self._refresh_data)
-        if not hasattr(self, '_address_done'):
-            self._address_done = True
-            safe_single_shot(200, self._try_address)
+        key = _weather_key()
+        self.location_detail.setText(f"📍 {config.city_name}  ({config.latitude:.4f}°, {config.longitude:.4f}°)")
+        stamp = time.time()
+        interval = 300 if config.pro_settings.get("auto_refresh") else 600
+        if (self._display_key == (key, config.light_pollution) and not self._weather_retry
+                and 0 <= stamp - self._last_refresh < interval):
+            self._activate_tab(self.tabs.currentIndex())
+            if config.is_pro:
+                self._update_pro_data()
+            return
+        if self._display_key is not None and self._display_key[0] != key:
+            self._apply_weather({"error": "loading"})
+            self._apply_forecast(None)
+            self.hourly_label.setText("正在获取逐小时预报…")
+            self._cached_moon_phase = {}
+            self.moon_icon.clear()
+            self.moon_name.clear()
+            self.moon_illum.clear()
+            self.pro_info.clear()
+            for label in (self.sunrise_label, self.sunset_label, self.moonrise_label, self.moonset_label):
+                label.setText("--:--")
+            while self.planet_list_layout.count():
+                self.planet_list_layout.takeAt(0).widget().deleteLater()
+        self._display_key = (key, config.light_pollution)
+        self._last_refresh = stamp
+        token = self._queued_refresh = object()
 
-    def _try_address(self):
-        from app.core.background_worker import run_in_background
+        def start():
+            if isValid(self) and self._queued_refresh is token:
+                self._queued_refresh = None
+                self._refresh_data()
 
-        def _fetch():
-            return get_full_address()
-
-        def _on_done(addr):
-            if addr:
-                self.location_detail.setText(f"📍 {addr}")
-
-        run_in_background(_fetch, on_finished=_on_done, on_error=lambda e: None)
+        safe_single_shot(0, start)
 
     def on_mode_changed(self, mode):
         self.pro_section.setVisible(mode == "professional")
-        if mode == "professional":
+        if mode == "professional" and self.isVisible() and self._display_key is not None:
             self._update_pro_data()
 
     def _refresh_data(self):
-        self._fetch_moon_phase_async()
+        if not isValid(self):
+            return
         self._update_astronomy()
-        safe_single_shot(0, self._update_weather)
+        self._update_weather()
+        self._update_hourly()
+        self._activate_tab(self.tabs.currentIndex())
         if config.is_pro:
-            safe_single_shot(100, self._update_pro_data)
-
-    def _fetch_moon_phase_async(self):
-        """月相计算较重（含 Skyfield），移至后台执行，避免主线程同步阻塞。"""
-        from app.core.background_worker import run_in_background
-
-        def _fetch():
-            return sky.get_moon_phase()
-
-        def _on_done(mp):
-            self._cached_moon_phase = mp or {}
-            self._update_moon_widgets()
-            if config.is_pro and hasattr(self, "pro_info"):
-                self._update_pro_data()
-
-        run_in_background(_fetch, on_finished=_on_done, on_error=lambda e: None)
+            self._update_pro_data()
 
     def _update_weather(self):
-        now = datetime.now().timestamp()
-        if self._weather_cache and (now - self._weather_cache_time) < 120:
-            weather = self._weather_cache
-            self._apply_weather(weather, aqi=getattr(self, "_aqi_cache", None))
-            self._apply_forecast(getattr(self, "_forecast_cache", None))
+        if not isValid(self):
+            return
+        key = _weather_key()
+        now = time.time()
+        if (self._weather_cache and self._weather_cache_key == key
+                and self._env_cache is not None
+                and not self._weather_retry and 0 <= now - self._weather_cache_time < 120):
+            aqi = self._aqi_cache if self._aqi_cache_key == key else None
+            forecast = self._forecast_cache if self._forecast_cache_key == key else None
+            self._apply_weather(self._weather_cache, aqi=aqi, env=self._env_cache)
+            self._apply_forecast(forecast)
+            return
+        if (self._weather_inflight and self._weather_inflight[0] == key
+                and 0 <= now - self._weather_inflight[1] < 600):
             return
 
         from app.core.background_worker import run_in_background
 
-        def _fetch():
-            # AQI 随天气一并后台获取，避免主线程同步网络调用冻结 UI（P0）
-            return get_weather(), get_forecast(), get_air_pollution()
+        request = (key, now)
+        self._weather_inflight = request
+        lat, lon = config.latitude, config.longitude
+        api_key = config.api_keys.get("openweather", "")
 
-        def _on_done(result):
+        def _fetch():
+            # 所有网络与 Skyfield 计算都在 worker 中完成。缓存命中时也绝不
+            # 在 GUI 线程补 AQI/星历，否则一次失败的 AQI 会让页面冻结 20s。
+            if api_key:
+                weather = get_weather(lat=lat, lon=lon, api_key=api_key)
+                forecast = get_forecast(lat=lat, lon=lon, api_key=api_key)
+                aqi = get_air_pollution(lat=lat, lon=lon, api_key=api_key)
+                missing_weather = not isinstance(weather, dict) or not weather or "error" in weather
+                missing_forecast = not isinstance(forecast, dict) or not isinstance(forecast.get("list"), list) or not forecast["list"]
+                if missing_weather or missing_forecast:
+                    model_weather, model_forecast = get_open_meteo_weather(lat, lon)
+                    if missing_weather:
+                        weather = model_weather
+                    if missing_forecast:
+                        forecast = model_forecast
+            else:
+                weather, forecast = get_open_meteo_weather(lat, lon)
+                aqi = None
+            ref_dt = site_now()
+            stamp = weather_number(weather.get("dt")) if isinstance(weather, dict) else None
+            if stamp is not None:
+                try:
+                    ref_dt = datetime.fromtimestamp(stamp, tz=ref_dt.tzinfo)
+                except (ValueError, OSError, OverflowError):
+                    pass
+            env = {"sun_alt": None, "moon_alt": None, "moon_phase": None, "time": ref_dt}
+            if not isinstance(weather, dict) or "error" in weather:
+                return weather, forecast, aqi, env
             try:
-                weather, forecast, aqi = result
-                if isinstance(weather, dict) and "error" not in weather:
-                    self._weather_cache = weather
-                    self._weather_cache_time = datetime.now().timestamp()
-                if isinstance(forecast, dict) and "error" not in forecast:
-                    self._forecast_cache = forecast
-                if isinstance(aqi, dict) and "error" not in aqi:
-                    self._aqi_cache = aqi
-                self._apply_weather(weather, aqi=aqi)
-                self._apply_forecast(forecast)
+                env["sun_alt"] = (sky.get_sun_position(ref_dt) or {}).get("altitude")
+                moon = sky.get_moon_position(ref_dt) or {}
+                env["moon_alt"] = moon.get("altitude")
+                env["moon_phase"] = moon.get("phase") or sky.get_moon_phase(ref_dt)
             except Exception:
                 pass
+            return weather, forecast, aqi, env
 
-        run_in_background(_fetch, on_finished=_on_done, on_error=lambda e: None)
+        def _on_done(result):
+            if not isValid(self) or self._weather_inflight is not request:
+                return
+            self._weather_inflight = None
+            if _weather_key() != key or not 0 <= time.time() - now < 600:
+                if self.isVisible():
+                    safe_single_shot(0, self._update_weather)
+                else:
+                    self._last_refresh = float("-inf")
+                return
+            try:
+                weather, forecast, aqi, env = result
+                self._weather_cache = weather if isinstance(weather, dict) and "error" not in weather else None
+                self._weather_cache_key = key
+                self._weather_cache_time = time.time()
+                self._env_cache = env
+                self._forecast_cache = forecast if isinstance(forecast, dict) and "error" not in forecast else None
+                self._forecast_cache_key = key
+                self._aqi_cache = aqi if isinstance(aqi, dict) and "error" not in aqi else None
+                self._aqi_cache_key = key
+                self._weather_retry = (self._weather_cache is None or self._forecast_cache is None)
+                self._apply_weather(weather, aqi=aqi, env=env)
+                self._apply_forecast(forecast)
+                if config.is_pro:
+                    self._update_pro_data()
+            except Exception:
+                traceback.print_exc()
 
-    def _apply_weather(self, weather, aqi=None):
+        def _on_error(_err):
+            if not isValid(self) or self._weather_inflight is not request:
+                return
+            self._weather_inflight = None
+            if _weather_key() != key:
+                if self.isVisible():
+                    safe_single_shot(0, self._update_weather)
+                else:
+                    self._last_refresh = float("-inf")
+                return
+            self._weather_retry = True
+            self._apply_weather(None)
+            self._apply_forecast(None)
 
-        moon_phase = getattr(self, '_cached_moon_phase', {}) or sky.get_moon_phase()
+        run_in_background(_fetch, on_finished=_on_done, on_error=_on_error)
+
+    def _apply_weather(self, weather, aqi=None, env=None):
+        env = env if isinstance(env, dict) else {}
+        moon_phase = env.get("moon_phase")
+        if not moon_phase:
+            moon_phase = getattr(self, '_cached_moon_phase', {}) or {}
 
         if isinstance(weather, dict) and "error" not in weather:
             # OpenWeatherMap 在部分站点会把 clouds / main / wind 显式返回 null；
@@ -551,72 +857,70 @@ class ForecastView(QWidget):
                 return v if isinstance(v, dict) else {}
 
             main = _obj("main")
-            clouds = _obj("clouds").get("all", 0)
-            if isinstance(clouds, bool) or not isinstance(clouds, (int, float)):
-                clouds = 0
-            vis = weather.get("visibility", 0)
-            if isinstance(vis, bool) or not isinstance(vis, (int, float)):
-                vis = 0
+            clouds = cloud_cover(weather)
+            vis = weather_number(weather.get("visibility"))
             wind = _obj("wind")
+            descriptions = weather.get("weather")
+            w0 = descriptions[0] if isinstance(descriptions, list) and descriptions and isinstance(descriptions[0], dict) else {}
+            desc = w0.get("description")
+            desc = desc if isinstance(desc, str) and desc else "--"
+            category = w0.get("main")
+            night = str(w0.get("icon", "")).endswith("n")
+            icons = {"Thunderstorm": "⛈", "Drizzle": "🌦", "Rain": "🌧", "Snow": "🌨",
+                     "Mist": "🌫", "Smoke": "🌫", "Haze": "🌫", "Dust": "🌫", "Fog": "🌫",
+                     "Clear": "🌙" if night else "☀️",
+                     "Clouds": "☁️" if night or (clouds is not None and clouds > 80) else "⛅"}
+            self._weather_icon.setText(f"{icons.get(str(category), '')}  {desc}".strip())
+            self.condition_labels["天气状况"].setText(desc)
+            for label, raw, unit in (
+                ("温度", main.get("temp"), "°C"), ("体感温度", main.get("feels_like"), "°C"),
+                ("气压", main.get("pressure"), " hPa"), ("湿度", main.get("humidity"), "%"),
+                ("云量", clouds, "%"), ("风速", wind.get("speed"), " m/s"),
+            ):
+                val = weather_number(raw)
+                self.condition_labels[label].setText(f"{val:g}{unit}" if val is not None else "--")
+            self.condition_labels["能见度"].setText(f"{vis / 1000:.1f} km" if vis is not None else "--")
+            direction = weather_number(wind.get("deg"))
+            self.condition_labels["风向"].setText(wind_direction(direction) if direction is not None else "--")
+            gust = weather_number(wind.get("gust"))
+            if gust is not None and gust > 0:
+                speed = self.condition_labels["风速"]
+                speed.setText(f"{speed.text()}  (阵风 {gust:g} m/s)")
 
-            w_list = weather.get("weather")
-            w0 = w_list[0] if (isinstance(w_list, list) and w_list and isinstance(w_list[0], dict)) else {}
-            w_desc = w0.get("description") or "--"
-            w_icon_code = w0.get("icon") or "01d"
-            w_main = w0.get("main") or ""
+            source = weather.get("source", "OpenWeather 当前天气")
+            stamp = weather_number(weather.get("dt"))
+            if stamp is not None:
+                try:
+                    updated = datetime.fromtimestamp(stamp, tz=site_now().tzinfo)
+                    source += f" · 观测点时间 {updated:%m-%d %H:%M}"
+                except (ValueError, OSError, OverflowError):
+                    pass
+            self.weather_source.setText(source)
 
-            icon_map = {
-                "Thunderstorm": "⛈", "Drizzle": "🌦", "Rain": "🌧",
-                "Snow": "🌨", "Mist": "🌫", "Smoke": "🌫",
-                "Haze": "🌫", "Dust": "🌫", "Fog": "🌫",
-                "Clear": "☀️" if "d" in w_icon_code else "🌙",
-                "Clouds": "⛅" if "d" in w_icon_code else "☁️",
-            }
-            if "Clouds" in w_main and isinstance(clouds, (int, float)) and clouds > 80:
-                w_emoji = "☁️"
-            else:
-                w_emoji = icon_map.get(w_main, "🌤")
-
-            self._weather_icon.setText(f"{w_emoji}  {w_desc}")
-            self.condition_labels["天气状况"].setText(w_desc)
-
-            temp = main.get("temp", "--")
-            feels_like = main.get("feels_like", "--")
-            temp_min = main.get("temp_min", "")
-            temp_max = main.get("temp_max", "")
-
-            if temp_min and temp_max:
-                temp_str = f"{temp}°C  (↓{temp_min} ↑{temp_max})"
-            else:
-                temp_str = f"{temp}°C"
-            self.condition_labels["温度"].setText(temp_str)
-            self.condition_labels["体感温度"].setText(f"{feels_like}°C")
-            self.condition_labels["气压"].setText(f'{main.get("pressure", "--")} hPa')
-            self.condition_labels["湿度"].setText(f'{main.get("humidity", "--")}%')
-            self.condition_labels["云量"].setText(f"{clouds}%")
-            self.condition_labels["能见度"].setText(f"{vis / 1000:.1f} km" if vis else "-- km")
-
-            wind_speed = wind.get("speed", "--")
-            wind_deg = wind.get("deg", 0)
-            wind_gust = wind.get("gust", 0)
-            self.condition_labels["风向"].setText(wind_direction(wind_deg) if isinstance(wind_deg, (int, float)) else "--")
-            gust_str = f"  (阵风 {wind_gust} m/s)" if wind_gust else ""
-            self.condition_labels["风速"].setText(f"{wind_speed} m/s{gust_str}")
-
-            # 计算太阳/月亮高度角与大气透明度，补全观星指数的新维度
-            dt = datetime.now()
-            sun_alt = (sky.get_sun_position(dt) or {}).get("altitude")
-            moon_alt = (sky.get_moon_position(dt) or {}).get("altitude")
-            if aqi is None:
-                aqi = get_air_pollution()
+            # 太阳/月亮高度来自 worker 的 env 快照；缓存命中时也不在 GUI
+            # 线程重新加载星历或补网络请求。
+            sun_alt = env.get("sun_alt")
+            moon_alt = env.get("moon_alt")
             pm25 = aqi.get("pm2_5") if (isinstance(aqi, dict) and "error" not in aqi) else None
+            pm25 = weather_number(pm25)
+            self.condition_labels["PM2.5"].setText(f"{pm25:g} µg/m³" if pm25 is not None else "--")
+            # 只用覆盖实况时刻的预报段；夜间风险另见逐小时与降水卡。
+            fc = (self._forecast_cache
+                  if self._forecast_cache_key == _weather_key() else None)
+            reference = env.get("time") or site_now()
+            pop = current_precipitation_probability(fc, reference.timestamp())
             score, desc, color, bp = calc_stargazing_index(
                 weather, moon_phase, sun_altitude=sun_alt,
-                moon_altitude=moon_alt, aqi_pm25=pm25)
+                moon_altitude=moon_alt, aqi_pm25=pm25, pop=pop)
+            self.gauge.setVisible(clouds is not None)
+            self.score_bar.setVisible(clouds is not None)
             self.gauge.setValue(score)
             self.score_bar.setValue(score)
             self.score_bar.setColor(color)
-            self.rating_label.setText(desc)
+            daylight = sun_alt is not None and sun_alt >= -6
+            if clouds is not None and daylight:
+                desc = "太阳尚高，当前不适合观星"
+            self.rating_label.setText(desc.replace("今晚", "当前"))
             self.rating_label.setStyleSheet(f"color: {color}; background: transparent; font-size: 15px; font-weight: bold;")
             # 从扣分明细生成一句话原因
             # 安全过滤：封顶项扣分文本为 "不建议" 等非数字，不能 int()
@@ -627,11 +931,15 @@ class ForecastView(QWidget):
                     pv = int(p)
                     if pv > 0:
                         main_deducts.append((f, pv))
-            if main_deducts:
+            if clouds is None:
+                self.advice_label.clear()
+            elif daylight:
+                self.advice_label.setText("夜间观测时段见逐小时预报。")
+            elif main_deducts:
                 reasons = ", ".join(f"{f} -{p}" for f, p in sorted(main_deducts, key=lambda x: -x[1])[:3])
                 self.advice_label.setText(f"主要扣分项：{reasons}")
             else:
-                self.advice_label.setText("各项条件均优秀，今晚是绝佳观测夜！")
+                self.advice_label.setText("已获取的条件均无扣分。")
             self._update_breakdown(bp)
         else:
             if weather is None:
@@ -642,25 +950,39 @@ class ForecastView(QWidget):
                 err = "no_key"
             code = weather.get("code", "?") if isinstance(weather, dict) else "?"
             msgs = {
-                "no_key": "🔑 请在设置中填写 OpenWeather API 密钥",
-                "invalid_key": "❌ API 密钥无效，请在设置中检查并重新填写",
-                "timeout": "⏱ 连接超时\nOpenWeatherMap 在中国大陆可能需要科学上网",
-                "http_error": f"⚠️ 服务返回错误 (HTTP {code})",
-                "network": "🌐 网络连接失败，请检查网络设置",
+                "no_key": "请在设置中填写 OpenWeather API 密钥",
+                "invalid_key": "API 密钥无效，请在设置中检查并重新填写",
+                "timeout": "天气服务连接超时",
+                "http_error": f"天气服务返回错误 (HTTP {code})",
+                "network": "网络连接失败，请检查网络设置",
+                "loading": "正在获取观测点天气…",
+                "parse_error": "天气数据不完整，暂无评分",
             }
-            msg = msgs.get(err, "🌐 网络连接失败，请检查网络设置")
+            msg = msgs.get(err, "网络连接失败，请检查网络设置")
+            self.gauge.hide()
+            self.score_bar.hide()
+            self.weather_source.clear()
             self.gauge.setValue(0)
             self.score_bar.setValue(0)
             self.score_bar.setColor(Theme.TEXT_MUTED)
-            self.rating_label.setText(msg.split("\n")[0])
+            self.rating_label.setText(msg)
             self.rating_label.setStyleSheet(f"color: {Theme.DANGER}; background: transparent; font-size: 15px; font-weight: bold;")
             self.advice_label.setText("")
+            # 失败时清掉上一轮天气详情，避免旧温度/云量看起来仍是实况。
+            try:
+                for label in self.condition_labels.values():
+                    label.setText("--")
+                self._weather_icon.setText("数据不可用")
+            except Exception:
+                pass
             self._update_breakdown([])
 
     def _apply_forecast(self, forecast):
         if isinstance(forecast, dict) and "error" not in forecast:
+            self._precip_source.setText(forecast.get("source", "OpenWeather 3 小时预报"))
             self._update_precip(forecast)
         else:
+            self._precip_source.clear()
             for lbl in ["2小时", "8小时", "12小时", "24小时"]:
                 self._precip_labels[lbl].setText("--")
 
@@ -670,10 +992,10 @@ class ForecastView(QWidget):
             result = check_precipitation(forecast, hours)
             if result["has_precip"]:
                 text = result["desc"]
-                color = Theme.WARNING if result["prob"] < 50 else Theme.DANGER
+                color = Theme.DANGER if (result["prob"] or 0) >= 50 else Theme.WARNING
             else:
-                text = "☀️ 无降水"
-                color = Theme.SUCCESS
+                text = result["desc"]
+                color = Theme.TEXT_MUTED if result["prob"] is None or result.get("partial") else Theme.SUCCESS
             self._precip_labels[label].setText(text)
             self._precip_labels[label].setStyleSheet(f"color: {color}; font-size: 12px; font-weight: bold; background: transparent;")
 
@@ -686,51 +1008,114 @@ class ForecastView(QWidget):
         self.moon_illum.setText(f"照明度: {moon.get('illumination', 0)}")
 
     def _update_astronomy(self):
-        self._update_moon_widgets()
+        key = _weather_key()
+        if self._astro_inflight and self._astro_inflight[0] == key:
+            return
+        request = (key, object())
+        self._astro_inflight = request
+        now = site_now()
+        reference = _tonight_reference(now)
 
         from app.core.background_worker import run_in_background
 
         def _compute():
-            return sky.get_sun_times(), sky.get_moon_times(), sky.get_planet_positions()
+            sun_times = sky.get_sun_times(now)
+            moon_times = sky.get_moon_times(now)
+            phase = (moon_times or {}).get("moon_phase") or sky.get_moon_phase(now)
+            return sun_times, moon_times, sky.get_planet_positions(reference), phase
 
         def _on_done(result):
+            if not isValid(self) or self._astro_inflight is not request:
+                return
+            self._astro_inflight = None
+            if _weather_key() != key:
+                if self.isVisible():
+                    safe_single_shot(0, self._update_astronomy)
+                return
             try:
-                sun_times, moon_times, planets = result
+                sun_times, moon_times, planets, phase = result
+                self._cached_moon_phase = phase or {}
+                self._update_moon_widgets()
+                if config.is_pro:
+                    self._update_pro_data()
                 if sun_times:
                     self.sunrise_label.setText(sun_times.get("sunrise", "--:--"))
                     self.sunset_label.setText(sun_times.get("sunset", "--:--"))
                 if moon_times:
-                    self.moonrise_label.setText(moon_times.get("moonrise", "--:--"))
-                    self.moonset_label.setText(moon_times.get("moonset", "--:--"))
-                for i in reversed(range(self.planet_list_layout.count())):
-                    w = self.planet_list_layout.itemAt(i).widget()
+                    mr = moon_times.get("moonrise", "--:--")
+                    ms = moon_times.get("moonset", "--:--")
+                    mrd = moon_times.get("moonrise_date", "")
+                    msd = moon_times.get("moonset_date", "")
+                    self.moonrise_label.setText(f"{mrd} {mr}".strip() if mr != "--:--" else mr)
+                    self.moonset_label.setText(f"{msd} {ms}".strip() if ms != "--:--" else ms)
+                while self.planet_list_layout.count():
+                    w = self.planet_list_layout.takeAt(0).widget()
                     if w:
                         w.deleteLater()
-                if planets:
-                    for p in planets:
+                # 只展示地平线以上的行星；-3° 的目标不属于当前可观测列表。
+                visible_planets = [p for p in (planets or [])
+                                   if p.get("altitude", -90) > 0
+                                   and not p.get("synthetic")]
+                if visible_planets:
+                    for p in visible_planets:
                         p_label = QLabel(
                             f"● {p['name']}  "
-                            f"高度: {p['altitude']:.0f}°  "
-                            f"星等: {p.get('magnitude', 0):.1f}"
+                            f"{reference:%H:%M} 高度: {p['altitude']:.0f}°  "
+                            f"星等约: {p.get('magnitude', 0):.1f}"
                         )
                         p_label.setFont(Theme.body())
                         p_label.setStyleSheet(f"color: {p.get('color', Theme.TEXT_SECONDARY)}; background: transparent;")
                         self.planet_list_layout.addWidget(p_label)
                 else:
-                    no_p = QLabel("今晚没有可见行星")
+                    no_p = QLabel(f"{reference:%H:%M} 暂无地平线以上的行星")
                     no_p.setFont(Theme.body())
                     no_p.setStyleSheet(f"color: {Theme.TEXT_MUTED}; background: transparent;")
                     self.planet_list_layout.addWidget(no_p)
             except Exception:
-                pass
+                traceback.print_exc()
 
-        run_in_background(_compute, on_finished=_on_done, on_error=lambda e: None)
+        def _on_error(_err):
+            if self._astro_inflight is request:
+                self._astro_inflight = None
+
+        run_in_background(_compute, on_finished=_on_done, on_error=_on_error)
 
     def _update_pro_data(self):
-        data = [f"观测坐标: {config.latitude}°N, {config.longitude}°E"]
+        if not isValid(self):
+            return
+        key = (_weather_key(), self._last_refresh)
+        if self._window_key == key:
+            self._show_pro_window(self._window)
+            return
+        if self._pro_request == key:
+            return
+        self._pro_request = key
+        from app.core.background_worker import run_in_background
+
+        def done(window):
+            if not isValid(self) or self._pro_request != key:
+                return
+            self._pro_request = None
+            if (_weather_key(), self._last_refresh) != key:
+                if self.isVisible():
+                    safe_single_shot(0, self._update_pro_data)
+                return
+            self._window_key, self._window = key, window
+            self._show_pro_window(window)
+
+        def failed(_err):
+            if isValid(self) and self._pro_request == key:
+                self._pro_request = None
+                self._show_pro_window(None)
+
+        run_in_background(sky.get_best_window, on_finished=done, on_error=failed)
+
+    def _show_pro_window(self, window):
+        key = _weather_key()
+        data = [f"观测坐标: {abs(config.latitude):.4f}°{'N' if config.latitude >= 0 else 'S'}, "
+                f"{abs(config.longitude):.4f}°{'E' if config.longitude >= 0 else 'W'}"]
         data.append(f"城市: {config.city_name}")
-        data.append(f"单位制: {'公制' if config.pro_settings.get('units') == 'metric' else '英制'}")
-        data.append(f"自动刷新: {'开' if config.pro_settings.get('auto_refresh') else '关'}")
+        data.append(f"预报自动刷新间隔 {5 if config.pro_settings.get('auto_refresh') else 10} 分钟")
 
         moon = getattr(self, '_cached_moon_phase', None)
         if moon:
@@ -740,24 +1125,14 @@ class ForecastView(QWidget):
         mjd = sky.get_mjd()
         data.append(f"JD: {jd}  |  MJD: {mjd}")
 
-        from app.core.background_worker import run_in_background
-
-        def _compute():
-            return sky.get_best_window()
-
-        def _on_done(window):
-            try:
-                wdata = list(data)
-                if window:
-                    wdata.append(f"最佳观测: {window['start']} - {window['end']}")
-                    wdata.append(f"窗口时长: {window['duration_hours']}h  质量: {window['quality']}")
-                if self._weather_cache and isinstance(self._weather_cache, dict):
-                    wdata.append(f"气压: {self._weather_cache.get('main', {}).get('pressure', '--')} hPa")
-                else:
-                    wdata.append("天气数据: 不可用")
-                if hasattr(self, "pro_info"):
-                    self.pro_info.setText("\n".join(wdata))
-            except Exception:
-                pass
-
-        run_in_background(_compute, on_finished=_on_done, on_error=lambda e: None)
+        if window:
+            spans = "；".join(f"{a:%m-%d %H:%M} 至 {b:%m-%d %H:%M}"
+                             for a, b in window.get("intervals", []))
+            data.append(f"天文黑夜：{spans or window['quality']}")
+            if spans:
+                data.append(f"合计 {window['duration_hours']} 小时 · {window['quality']}")
+        if self._weather_cache_key == key and self._weather_cache:
+            data.append(f"气压: {self.condition_labels['气压'].text()}")
+        else:
+            data.append("天气数据: 不可用")
+        self.pro_info.setText("\n".join(data))

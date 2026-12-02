@@ -1,0 +1,21 @@
+Shield: [![CC BY-SA 4.0][cc-by-sa-shield]][cc-by-sa]
+
+This work is licensed under a
+[Creative Commons Attribution-ShareAlike 4.0 International License][cc-by-sa].
+
+[![CC BY-SA 4.0][cc-by-sa-image]][cc-by-sa]
+
+[cc-by-sa]: http://creativecommons.org/licenses/by-sa/4.0/
+[cc-by-sa-image]: https://licensebuttons.net/l/by-sa/4.0/88x31.png
+[cc-by-sa-shield]: https://img.shields.io/badge/License-CC%20BY--SA%204.0-lightgrey.svg
+
+Positions, identifiers and photometry: David Nash and contributors, HYG Database v4.1.
+The same attribution and license apply to hyg_display.json, a subset of these
+rows selected for StarTrail's four display tiers.
+https://github.com/astronexus/HYG-Database
+
+Chinese star names and historical aliases: Stellarium Chinese sky culture,
+Karrie Berglund, Sun Shuwei and contributors, CC BY-SA 4.0. StarTrail selects
+entries by Hipparcos identifier and retains common modern display names.
+https://github.com/Stellarium/stellarium/blob/023040b5241badc9ea0b29428e3ef3f35d2fc65b/skycultures/chinese/index.json
+https://github.com/Stellarium/stellarium/blob/023040b5241badc9ea0b29428e3ef3f35d2fc65b/skycultures/chinese/description.md

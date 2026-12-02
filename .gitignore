@@ -45,4 +45,10 @@ IC_tmp.csv
 
 # Generated diagnostic images
 tools/_*.png
+tools/_*.log
 _diag_*.png
+
+# Local test & lint caches
+.test-runtime/
+.ruff_cache/
+StarTrail_test_*.zip

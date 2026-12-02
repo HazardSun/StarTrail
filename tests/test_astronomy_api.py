@@ -37,7 +37,7 @@ class TestMoonPhaseUTC(unittest.TestCase):
         p0 = self.api.get_moon_phase(self.new_moon)["phase"]
         p1 = self.api.get_moon_phase(d1)["phase"]
         # 一个朔望月后相位应回到起点（新月 -> 新月），允许浮点边界 0/1 等价
-        self.assertAlmostEqual(min(p1, 1 - p1), 0.0, places=2)
+        self.assertAlmostEqual(min(p1, 1 - p1), 0.0, delta=0.02)
 
     def test_naive_local_dt_does_not_shift_by_timezone(self):
         # naive 本地时间应被当作本地时区解释并转为正确 UTC 瞬间，

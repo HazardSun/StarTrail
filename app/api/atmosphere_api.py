@@ -1,12 +1,9 @@
 import math
-import time
-from datetime import datetime, timedelta
+from datetime import timedelta, timezone
 
 from app.config import config
-from app.api.weather_api import get_weather
-
-_FORECAST_CACHE = None
-_FORECAST_CACHE_TIME = 0
+from app.core.time_utils import site_now, to_site
+from app.api.weather_api import cloud_cover, get_weather
 
 
 def compute_seeing(ws_10m, humidity, cloud_pct, temp_c, is_night):
@@ -76,79 +73,67 @@ def get_seeing_advice(seeing, extinction, cloud_pct, is_night):
     return parts
 
 
+def estimate_atmosphere(weather, sun_altitude):
+    """从同一时刻的云量、湿度与地面风速估算视宁度和消光。"""
+    if not isinstance(weather, dict):
+        return None
+    main, wind = weather.get("main"), weather.get("wind")
+    if not isinstance(main, dict) or not isinstance(wind, dict):
+        return None
+    cloud_pct = cloud_cover(weather)
+    humidity, ws, temp = main.get("humidity"), wind.get("speed"), main.get("temp")
+    if (cloud_pct is None or type(humidity) not in (float, int) or not 0 <= humidity <= 100
+            or type(ws) not in (float, int) or not math.isfinite(ws) or ws < 0):
+        return None
+    is_night = sun_altitude < -6
+    seeing = compute_seeing(ws, humidity, cloud_pct, temp, is_night)
+    extinction = compute_extinction(humidity, cloud_pct)
+    label, color, icon = get_seeing_rating(seeing)
+    return {
+        "seeing": seeing, "extinction": extinction, "rating_label": label,
+        "rating_color": color, "rating_icon": icon, "is_night": is_night,
+        "advice": get_seeing_advice(seeing, extinction, cloud_pct, is_night),
+        "temp": round(temp, 1) if type(temp) in (int, float) and math.isfinite(temp) else "--",
+        "humidity": humidity, "wind_speed": round(ws, 1), "cloud_pct": cloud_pct,
+    }
+
+
 def get_atmosphere_forecast():
-    """Compute 6-hour atmosphere quality forecast.
+    from app.api.astronomy_api import approximate_sun_altitude
+    from app.api.stargazing_forecast import get_hourly_forecast, hourly_weather, forecast_at
 
-    Returns a dict with:
-      - current: {seeing, extinction, rating, advice}
-      - hourly: list of {hour, seeing, rating, extinction} (6 data points)
-    """
-    global _FORECAST_CACHE, _FORECAST_CACHE_TIME
-    now = datetime.now()
-    if _FORECAST_CACHE and (now.timestamp() - _FORECAST_CACHE_TIME) < 180:
-        return _FORECAST_CACHE
+    lat, lon = config.latitude, config.longitude
+    key = config.api_keys.get("openweather")
+    now = site_now()
+    rows = get_hourly_forecast(lat, lon, hours=6, timeout=8)
+    sun_altitude = approximate_sun_altitude(lat, lon, now)
+    current = None
+    if key:
+        weather = get_weather(lat=lat, lon=lon, api_key=key, timeout=8)
+        current = estimate_atmosphere(weather, sun_altitude)
+        if current:
+            current["source"] = "OpenWeather 当前天气"
+    if current is None:
+        row = forecast_at(rows, now)
+        if row:
+            current = estimate_atmosphere(hourly_weather(row), sun_altitude)
+            if current:
+                current["source"] = f"Open-Meteo {to_site(row['time']):%H:%M} 预报"
 
-    weather = get_weather(timeout=8)
-    result = {"current": None, "hourly": []}
-
-    if isinstance(weather, dict) and "error" not in weather:
-        main = weather.get("main", {})
-        wind = weather.get("wind", {})
-        clouds = weather.get("clouds", {})
-        w_list = weather.get("weather", [{}])
-
-        temp = main.get("temp", 20)
-        humidity = main.get("humidity", 50)
-        ws = wind.get("speed", 5)
-        cloud_pct = clouds.get("all", 30)
-        w_icon = w_list[0].get("icon", "01d") if w_list else "01d"
-        is_night = w_icon.endswith("n") if w_icon else False
-
-        seeing = compute_seeing(ws, humidity, cloud_pct, temp, is_night)
-        extinction = compute_extinction(humidity, cloud_pct)
-        rating_label, rating_color, rating_icon = get_seeing_rating(seeing)
-        advice = get_seeing_advice(seeing, extinction, cloud_pct, is_night)
-
-        result["current"] = {
-            "seeing": seeing,
-            "extinction": extinction,
-            "rating_label": rating_label,
-            "rating_color": rating_color,
-            "rating_icon": rating_icon,
-            "advice": advice,
-            "temp": round(temp, 1),
-            "humidity": humidity,
-            "wind_speed": round(ws, 1),
-            "cloud_pct": cloud_pct,
-            "location": config.city_name,
-        }
-
+    hourly = []
+    start = now.astimezone(timezone.utc).replace(minute=0, second=0, microsecond=0)
+    for i in range(6):
+        at = start + timedelta(hours=i)
+        row = forecast_at(rows, at)
+        estimate = None
+        if row:
+            estimate = estimate_atmosphere(
+                hourly_weather(row), approximate_sun_altitude(lat, lon, row["time"]))
+        hourly.append({
+            "hour": to_site(at).strftime("%H:%M"),
+            "seeing": estimate["seeing"] if estimate else None,
+            "color": estimate["rating_color"] if estimate else "",
+        })
+    if not any(item["seeing"] is not None for item in hourly):
         hourly = []
-        base_hour = now.hour
-        for i in range(6):
-            h = (base_hour + i) % 24
-            hour_is_night = h < 5 or h > 19
-            hour_seeing = compute_seeing(
-                ws * (0.7 + 0.1 * math.sin(i * 1.2)),
-                max(30, humidity + int(5 * math.sin(i * 0.8))),
-                max(0, min(100, cloud_pct + int(10 * math.sin(i * 0.5)))),
-                temp + int(2 * math.sin(i * 0.6)),
-                hour_is_night,
-            )
-            hr_label, hr_color, hr_icon = get_seeing_rating(hour_seeing)
-            hourly.append({
-                "hour": f"{h:02d}:00",
-                "seeing": hour_seeing,
-                "rating_label": hr_label,
-                "color": hr_color,
-                "icon": hr_icon,
-                "is_night": hour_is_night,
-            })
-        result["hourly"] = hourly
-    else:
-        result["error"] = weather.get("error", "unknown") if isinstance(weather, dict) else "unknown"
-
-    if "error" not in result:
-        _FORECAST_CACHE = result
-        _FORECAST_CACHE_TIME = now.timestamp()
-    return result
+    return {"current": current, "hourly": hourly}

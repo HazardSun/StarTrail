@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
-import shutil, subprocess, sys, os
+import filecmp
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
 from pathlib import Path
+from app import __version__
 
-BASE = Path(__file__).parent
-DIST = BASE / "dist"
-PYTHON = sys.executable
-
-os.chdir(BASE)
+BASE = Path(__file__).resolve().parent
+ZIP_NAME = f"StarTrail_v{__version__}.zip"
 
 EXCLUDE = [
     "PySide6.Qt3DAnimation", "PySide6.Qt3DCore", "PySide6.Qt3DExtras",
@@ -39,38 +42,26 @@ EXCLUDE = [
     "win32com",
 ]
 
-# 构建前置断言：必需的数据文件必须存在，否则 PyInstaller 会静默打成残缺包
-for req in ["de421.bsp", "data"]:
-    if not (BASE / req).exists():
-        print(f"  ERROR: 构建所需文件缺失: {req}")
-        sys.exit(2)
+def prepare_openssl(internal):
+    """Check only the DLLs linked by this Python's _ssl extension."""
+    import _ssl
+    from PyInstaller.depend.bindepend import get_imports
 
-cmd = [str(PYTHON), "-m", "PyInstaller",
-       "--windowed", "--onedir", "--noconfirm", "--clean", "--noupx",
-       "--name", "StarTrail",
-       "--add-data", f"data{os.pathsep}data",
-       "--add-data", f"de421.bsp{os.pathsep}.",
-       "--collect-all", "PySide6",
-       "--collect-all", "skyfield",
-       "--collect-all", "psutil",
-       "--collect-all", "numpy"]
+    dependencies = get_imports(_ssl.__file__, search_paths=[str(Path(_ssl.__file__).parent)])
+    for name, resolved in dependencies:
+        if not name.lower().startswith(("libssl", "libcrypto")):
+            continue
+        if not resolved:
+            raise RuntimeError(f"Cannot resolve Python OpenSSL dependency: {name}")
+        target = internal / name
+        if target.exists():
+            if not filecmp.cmp(resolved, target, shallow=False):
+                raise RuntimeError(f"Conflicting OpenSSL DLL: {target} (Python requires {resolved})")
+        else:
+            shutil.copy2(resolved, target)
 
-for m in EXCLUDE:
-    cmd.extend(["--exclude-module", m])
 
-cmd.append(str(BASE / "main.py"))
-
-print("Building StarTrail...")
-print(f"Excluded {len(EXCLUDE)} Python modules")
-print()
-
-proc = subprocess.run(cmd, capture_output=False)
-
-exe_dir = DIST / "StarTrail"
-exe_path = exe_dir / "StarTrail.exe"
-
-if proc.returncode == 0 and exe_path.exists():
-    internal = exe_dir / "_internal"
+def prune_qt(internal):
     pyside = internal / "PySide6"
     plugins = internal / "PySide6" / "plugins"
 
@@ -118,54 +109,97 @@ if proc.returncode == 0 and exe_path.exists():
             killed_size += f.stat().st_size
             f.unlink()
 
-    # ══ 修正：强制使用与 _ssl.pyd 同版本的 OpenSSL DLL ══
-    # PyInstaller 的 --collect-all PySide6 会把 Qt 自带的 OpenSSL（如 3.2.3）收进
-    # _internal 并覆盖 Python 配套的 OpenSSL（3.5.7）。_ssl.pyd 链接的是 3.5.7 的
-    # 导出函数，加载时会报「找不到指定的程序」→ 整个 ssl 模块不可用 → 所有 HTTPS
-    # （维基/天气）全挂。这里用 _ssl 模块所在目录的同名 DLL 强制覆盖，保证 Python
-    # 与 Qt 共用同一份（3.5.7）OpenSSL，二者 ABI 兼容。
+    return killed_size
+
+
+def publish(stage, base, bundle, archive):
+    dist = base / "dist"
+    # Two simultaneous builds can stage independently. Serialize just the two renames.
+    with (dist / ".publish.lock").open("a+b") as lock:
+        lock.seek(0)
+        if sys.platform == "win32":
+            import msvcrt
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        replace_release(stage, base, bundle, archive)
+
+
+def replace_release(stage, base, bundle, archive):
+    dist = base / "dist"
+    target = dist / bundle.name
+    backup = stage / "previous-release"
+    if target.exists():
+        target.rename(backup)
     try:
-        import _ssl as _ssl_mod  # noqa: F401  (ensure it imports in build env)
-        _ssl_dir = os.path.dirname(_ssl_mod.__file__)
-        for _dll in ("libssl-3-x64.dll", "libcrypto-3-x64.dll"):
-            _src = os.path.join(_ssl_dir, _dll)
-            _dst = internal / _dll
-            if os.path.exists(_src):
-                shutil.copyfile(_src, _dst)
-                print(f"  Patched OpenSSL: {_dll} <- {_src}")
-            else:
-                print(f"  WARN: OpenSSL source missing: {_src}")
-    except Exception as _e:  # noqa: BLE001
-        print(f"  WARN: OpenSSL patch failed: {_e}")
+        bundle.rename(target)
+        try:
+            os.replace(archive, base / archive.name)
+        except BaseException:
+            target.rename(bundle)
+            raise
+    except BaseException:
+        if backup.exists():
+            backup.rename(target)
+        raise
 
-    total_mb = sum(f.stat().st_size for f in exe_dir.rglob("*") if f.is_file()) / 1048576
-    killed_mb = killed_size / 1048576
-    print()
-    print("=" * 50)
-    print(f"  Build OK!  EXE: {exe_path}")
-    print(f"  Removed: {killed_mb:.0f} MB of unused Qt assets")
-    print(f"  Final size: {total_mb:.0f} MB")
-    print("=" * 50)
 
-    zip_name = "StarTrail_v1.2.0.zip"
-    zip_path = BASE / zip_name
-    if zip_path.exists():
-        zip_path.unlink()
-    shutil.make_archive(str(zip_path.with_suffix("")), "zip", exe_dir)
-    zip_mb = zip_path.stat().st_size / 1048576
-    print(f"  ZIP: {zip_name} ({zip_mb:.0f} MB)")
+def build(base=BASE):
+    for name in ("de421.bsp", "data/hyg_stars.json", "data/dso_catalog.json",
+                 "data/minor_bodies.json", "data/constellations.json", "data/models/denoiser.onnx"):
+        if not (base / name).is_file():
+            raise FileNotFoundError(f"Required build resource is missing: {name}")
 
-    # 成功后才清理构建中间产物（失败时保留 build/ 与 warn 日志便于排查）
-    for p in [BASE / "build", BASE / "__pycache__"]:
-        shutil.rmtree(p, ignore_errors=True)
-    for p in BASE.rglob("__pycache__"):
-        shutil.rmtree(p, ignore_errors=True)
-    spec = BASE / "StarTrail.spec"
-    if spec.exists():
-        spec.unlink()
-else:
-    print()
-    print(f"  Build FAILED (code: {proc.returncode})")
-    print("  构建产物与 warn 日志保留在 build/ 与 dist/，便于排查缺失模块。")
-    # 以非零退出码终止，避免 CI / 脚本把坏包误判为成功
-    sys.exit(proc.returncode or 1)
+    dist = base / "dist"
+    dist.mkdir(exist_ok=True)
+    stage = Path(tempfile.mkdtemp(prefix=".startrail-build-", dir=dist))
+    cmd = [
+        sys.executable, "-m", "PyInstaller", "--windowed", "--onedir", "--noconfirm",
+        "--clean", "--noupx", "--name", "StarTrail", "--distpath", str(stage / "dist"),
+        "--workpath", str(stage / "work"), "--specpath", str(stage),
+        "--additional-hooks-dir", str(base / "pyinstaller_hooks"),
+        "--add-data", f"{base / 'data'}{os.pathsep}data",
+        "--add-data", f"{base / 'de421.bsp'}{os.pathsep}.",
+    ]
+    # The standard hooks collect Qt's platform and image plugins, software GL,
+    # PyOpenGL's array handlers, Skyfield data and NumPy's native libraries.
+    # Collecting whole wheels also ships Qt Designer, test suites and thousands
+    # of duplicate Python sources alongside their compiled PYZ entries.
+    cmd.extend(["--hidden-import", "socks"])
+    cmd.extend(["--collect-data", "tzdata"])
+    for name in EXCLUDE:
+        cmd.extend(["--exclude-module", name])
+    cmd.append(str(base / "main.py"))
+
+    print(f"Building StarTrail in {stage}", flush=True)
+    subprocess.run(cmd, cwd=base, check=True)
+    bundle = stage / "dist" / "StarTrail"
+    if not (bundle / "StarTrail.exe").is_file():
+        raise FileNotFoundError(f"PyInstaller did not produce an executable in {bundle}")
+    internal = bundle / "_internal"
+    removed = prune_qt(internal)
+    if sys.platform == "win32":
+        prepare_openssl(internal)
+        # PyWinRT's hook must collect both projection tables and native extensions.
+        subprocess.run([str(bundle / "StarTrail.exe"), "--check-location-backend"],
+                       cwd=bundle, check=True, timeout=20)
+        subprocess.run([str(bundle / "StarTrail.exe"), "--check-equipment-backend"],
+                       cwd=bundle, check=True, timeout=60)
+        subprocess.run([str(bundle / "StarTrail.exe"), "--check-observing-backend"],
+                       cwd=bundle, check=True, timeout=90)
+        # The standard onnxruntime hook collects its capi directory's native libraries.
+        # Test DLL loading and CPU inference even on build machines with no DX12 GPU.
+        subprocess.run([str(bundle / "StarTrail.exe"), "--check-enhancement-backend"],
+                       cwd=bundle, check=True, timeout=60)
+    archive = stage / ZIP_NAME
+    shutil.make_archive(str(archive.with_suffix("")), "zip", bundle)
+    publish(stage, base, bundle, archive)
+    shutil.rmtree(stage)
+    print(f"Build OK!  EXE: {dist / 'StarTrail' / 'StarTrail.exe'}")
+    print(f"Removed {removed / 1048576:.0f} MB of unused Qt assets")
+    print(f"ZIP: {base / ZIP_NAME}")
+
+
+if __name__ == "__main__":
+    build()

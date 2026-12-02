@@ -10,7 +10,8 @@
   "m0": 274.0,
   "epoch_jd": 2461200.5,
   "mag": 7.0,
-  "color": "#C9A66B"
+  "color": "#C9A66B",
+  "horizons": "1;"
  },
  {
   "name": "灶神星 4 Vesta",
@@ -23,7 +24,8 @@
   "m0": 81.2,
   "epoch_jd": 2461200.5,
   "mag": 6.0,
-  "color": "#C9A66B"
+  "color": "#C9A66B",
+  "horizons": "4;"
  },
  {
   "name": "智神星 2 Pallas",
@@ -36,7 +38,8 @@
   "m0": 254.0,
   "epoch_jd": 2461200.5,
   "mag": 8.0,
-  "color": "#C9A66B"
+  "color": "#C9A66B",
+  "horizons": "2;"
  },
  {
   "name": "婚神星 3 Juno",
@@ -49,7 +52,8 @@
   "m0": 263.0,
   "epoch_jd": 2461200.5,
   "mag": 8.5,
-  "color": "#C9A66B"
+  "color": "#C9A66B",
+  "horizons": "3;"
  },
  {
   "name": "鸢星 7 Iris",
@@ -62,7 +66,8 @@
   "m0": 115.0,
   "epoch_jd": 2461200.5,
   "mag": 8.5,
-  "color": "#C9A66B"
+  "color": "#C9A66B",
+  "horizons": "7;"
  },
  {
   "name": "韶神星 6 Hebe",
@@ -75,7 +80,8 @@
   "m0": 44.7,
   "epoch_jd": 2461200.5,
   "mag": 8.0,
-  "color": "#C9A66B"
+  "color": "#C9A66B",
+  "horizons": "6;"
  },
  {
   "name": "灵神星 15 Eunomia",
@@ -88,7 +94,8 @@
   "m0": 160.0,
   "epoch_jd": 2461200.5,
   "mag": 8.5,
-  "color": "#C9A66B"
+  "color": "#C9A66B",
+  "horizons": "15;"
  },
  {
   "name": "花神星 8 Flora",
@@ -101,7 +108,8 @@
   "m0": 259.0,
   "epoch_jd": 2461200.5,
   "mag": 8.5,
-  "color": "#C9A66B"
+  "color": "#C9A66B",
+  "horizons": "8;"
  },
  {
   "name": "爱神星 433 Eros",
@@ -114,7 +122,8 @@
   "m0": 62.5,
   "epoch_jd": 2461200.5,
   "mag": 10.5,
-  "color": "#C9A66B"
+  "color": "#C9A66B",
+  "horizons": "433;"
  },
  {
   "name": "灵后星 16 Psyche",
@@ -127,7 +136,8 @@
   "m0": 79.8,
   "epoch_jd": 2461200.5,
   "mag": 9.5,
-  "color": "#C9A66B"
+  "color": "#C9A66B",
+  "horizons": "16;"
  },
  {
   "name": "桂神星 29 Amphitrite",
@@ -140,7 +150,8 @@
   "m0": 193.0,
   "epoch_jd": 2461200.5,
   "mag": 9.5,
-  "color": "#C9A66B"
+  "color": "#C9A66B",
+  "horizons": "29;"
  },
  {
   "name": "欧女星 52 Europa",
@@ -153,7 +164,8 @@
   "m0": 349.0,
   "epoch_jd": 2461200.5,
   "mag": 9.0,
-  "color": "#C9A66B"
+  "color": "#C9A66B",
+  "horizons": "52;"
  },
  {
   "name": "哈雷彗星 1P/Halley",
@@ -166,7 +178,8 @@
   "m0": 274.0,
   "epoch_jd": 2439875.5,
   "mag": 14.0,
-  "color": "#7FE3C0"
+  "color": "#7FE3C0",
+  "horizons": "DES=1P;CAP;NOFRAG;"
  },
  {
   "name": "恩克彗星 2P/Encke",
@@ -179,11 +192,12 @@
   "m0": 243.0,
   "epoch_jd": 2459847.5,
   "mag": 10.0,
-  "color": "#7FE3C0"
+  "color": "#7FE3C0",
+  "horizons": "DES=2P;CAP;NOFRAG;"
  },
  {
   "name": "楚留莫夫-格拉希门克 67P/Churyumov-Gerasimenko",
-  "type": "asteroid",
+  "type": "comet",
   "a": 3.46,
   "e": 0.641,
   "i": 7.04,
@@ -192,6 +206,7 @@
   "m0": 8.86,
   "epoch_jd": 2457305.5,
   "mag": 12.0,
-  "color": "#C9A66B"
+  "color": "#7FE3C0",
+  "horizons": "DES=67P;CAP;NOFRAG;"
  }
 ]
